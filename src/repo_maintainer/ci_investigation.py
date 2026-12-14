@@ -38,7 +38,7 @@ def investigate_ci(repository, spec, event, reader, guard, *, baseline_reader=No
     failed = next((j for j in packet['jobs'] if j['status'] == 'completed'
                    and j['conclusion'] in {'failure', 'timed_out', 'action_required'}), None)
     # Empty host policy stays disabled; metadata can still guide investigation.
-    log_requested = bool(failed and reader.transport.policy.hosts)
+    log_requested = bool(failed and failed.get('steps') and reader.transport.policy.hosts)
     if log_requested:
         packet = reader.observe(spec['github_url'], failure['id'], failure['attempt'], failed['id'],
             expected_repository_id=packet['repository']['id'], expected_head_sha=head)
@@ -73,6 +73,8 @@ def investigate_ci(repository, spec, event, reader, guard, *, baseline_reader=No
         'excerpt_truncated': log.get('excerpt_truncated'),
         'complete_packet_preserved': False,
         'synthetic': packet['synthetic']}
+    from .ci_repair import no_steps_observation
+    evidence['no_steps_observation'] = no_steps_observation(packet)
     result = {'schema_version': 1, 'status': 'investigated', 'base_sha': head,
         'selection': {'repository': slug, 'run_id': failure['id'], 'attempt': failure['attempt']},
         'selection_sha256': fingerprint([slug.casefold(), head, failure['id'], failure['attempt']]),

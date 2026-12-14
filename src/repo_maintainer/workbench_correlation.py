@@ -430,6 +430,14 @@ class WorkbenchCorrelation:
     @staticmethod
     def _continuation_receipt(root,row):
         """A narrower reference to the existing repair owner, never a new claim."""
+        if row['kind']=='first_plan_after_unused_intent':
+            return {**root,'purpose':'first-plan-after-unused-intent-v1',
+                **({'pristine_native_sha256':fingerprint(row['pristine_native'])} if row.get('pristine_native') else {}),
+                'execution_id':'monitor-continuation:'+row['id'],'root_execution_id':root['execution_id'],
+                'root_receipt_sha256':fingerprint(root),'continuation_id':row['id'],
+                'original_intent_sha256':row['original_intent_sha256'],'inspection_sha256':row['inspection_sha256'],
+                'binding_sha256':fingerprint(row['binding']),'job_id':row['job_id'],
+                'previous_intent_sha256':row['previous_intent_sha256'],'predecessor_id':row['predecessor_id']}
         return {**root,'purpose':MONITOR_CONTINUATION_PURPOSE,
             'execution_id':'monitor-continuation:'+row['id'],
             'root_execution_id':root['execution_id'],'root_receipt_sha256':fingerprint(root),
@@ -470,7 +478,7 @@ class WorkbenchCorrelation:
             budget=registry.budget()
             require(not budget['requests_reserved_unknown'] and budget['requests_remaining']>0,
                     '原请求消费未知或额度耗尽；不开始新的关联后继')
-            require(row.get('kind')=='continuation' and row.get('event_id')==event['id']
+            require(row.get('kind') in {'continuation','first_plan_after_unused_intent'} and row.get('event_id')==event['id']
                     and row.get('status')=='started','后继原意图或purpose不符')
             require(registry.load('monitor_continuation_head').get(event['id'])=={'id':row['id']}
                     and registry.load('monitor_continuation').get(row['id'])==row,
@@ -494,7 +502,7 @@ class WorkbenchCorrelation:
                     and registry.load(RECEIPTS).get(row['id']) is None,
                     '原只读结果核对不能成为新的派发意图')
             return
-        require(row['kind']=='continuation','原后继purpose类型已变化；不能跳过派发核验')
+        require(row['kind'] in {'continuation','first_plan_after_unused_intent'},'原后继purpose类型已变化；不能跳过派发核验')
         receipt=row.get('correlation')
         require(receipt and receipt==self._continuation_receipt(root,row)
                 and registry.load(RECEIPTS).get(row['id'])==receipt,
@@ -504,6 +512,21 @@ class WorkbenchCorrelation:
         with self.lock:
             root=self._monitor_owner(mid,event)
             if root is not None:self._verify_monitor_continuation(mid,event,root)
+
+    def verify_unused_monitor(self,mid,event):
+        """An unused predecessor can fail before its own typed receipt is written."""
+        with self.lock:
+            root = self._monitor_owner(mid,event)
+            if root is None:
+                return
+            registry = self.hub.monitor.registries[mid]
+            head = registry.load('monitor_continuation_head').get(event['id'])
+            if head:
+                row = registry.load('monitor_continuation').get(head['id'])
+                require(row and row['kind']=='first_plan_after_unused_intent'
+                        and row['status']=='failed_no_replay','旧后继状态不能重新规划')
+                if row.get('correlation') is not None or head['id'] in registry.load(RECEIPTS):
+                    self._verify_monitor_continuation(mid,event,root)
 
     def verify(self,registry,receipt,current):
         if receipt is None:return

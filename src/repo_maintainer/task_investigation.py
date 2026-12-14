@@ -45,7 +45,7 @@ class TaskInvestigation:
         self.guard = guard or (lambda: None)
 
     def register(self, *, repository_id, base_sha, read_roots, policy_sha256,
-                 expires_at, max_calls=50, max_output_bytes=262144):
+                 expires_at, max_calls=50, max_output_bytes=262144, existing_only=False):
         """New-task controller call only, after its original rules/grant check."""
         _require(all(isinstance(v, str) and re.fullmatch(r'[a-f0-9]{64}', v)
                      for v in (repository_id, policy_sha256)), 'Invalid investigation authority binding')
@@ -54,7 +54,15 @@ class TaskInvestigation:
         _require(type(max_calls) is int and 1 <= max_calls <= 500
                  and type(max_output_bytes) is int and 1024 <= max_output_bytes <= 1048576,
                  'Invalid investigation tool bounds')
-        _require(_deadline(expires_at) > datetime.now(timezone.utc), 'Investigation scope expired')
+        deadline = _deadline(expires_at)
+        if deadline <= datetime.now(timezone.utc):
+            # An expired original may be reused only if an explicit renewal is
+            # already active. Check this before cataloguing the committed tree.
+            with self.registry.transaction() as db:
+                _require(db.execute("SELECT 1 FROM objects WHERE kind='task_investigation' AND id=?",
+                                    (self.task_id,)).fetchone(), 'Investigation scope expired')
+                original = self._record(db)
+                _require(original['scope']['expires_at']==expires_at,'Existing investigation scope cannot be replaced')
         self.guard()
         tree = CommittedTree(self.repository, base_sha, read_roots)
         scope = {'kind': 'task-investigation-v1', 'task_id': self.task_id,
@@ -75,6 +83,8 @@ class TaskInvestigation:
                 _require(old.get('scope') == scope and old.get('scope_sha256') == _hash(scope),
                          'Existing investigation scope cannot be replaced')
                 return old['scope_sha256']
+            _require(not existing_only,'Original Native investigation grant is missing')
+            _require(deadline > datetime.now(timezone.utc), 'Investigation scope expired')
             self.registry.put('task_investigation', self.task_id, record, db)
         return record['scope_sha256']
 
@@ -87,12 +97,12 @@ class TaskInvestigation:
                 return None
             return deepcopy(self._record(db)['scope'])
 
-    def journal(self):
+    def journal(self, *, historical=False):
         """Validated original row for Native transcript/receipt reconciliation."""
         with self.registry.transaction() as db:
-            return deepcopy(self._record(db))
+            return deepcopy(self._record(db,historical=historical))
 
-    def _record(self, db):
+    def _record(self, db, *, historical=False):
         saved = db.execute("SELECT body FROM objects WHERE kind=? AND id=?",
                            ('task_investigation', self.task_id)).fetchone()
         row = json.loads(saved[0]) if saved else None
@@ -135,8 +145,9 @@ class TaskInvestigation:
                  'Investigation receipt accounting differs')
         _require(scope.get('repository_id') == repository_identity(self.repository.root, self.repository.common_dir),
                  'Investigation repository identity differs')
-        _require(_deadline(scope['expires_at']) > datetime.now(timezone.utc),
-                 'Investigation scope expired')
+        from .investigation_renewal import history
+        _,expiry = history(db,row)
+        _require(historical or _deadline(expiry) > datetime.now(timezone.utc), 'Investigation scope expired')
         return row
 
     def _tree(self, row):

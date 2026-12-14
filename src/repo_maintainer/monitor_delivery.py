@@ -55,7 +55,7 @@ class MonitorDelivery(CandidateDelivery):
             and task['scope']['policy_sha256']==fingerprint(expected_policy)
             and task['scope']['tests_sha256']==fingerprint(policy.allowed_tests),'原Pi任务与候选或范围不符')
         with store.lease(task_id,task['scope'],task['revision']) as lease:
-            lease.descriptor()  # Original full-file/schema verification; no model/SDK recovery.
+            lease.descriptor(historical=True)  # Original full-file/schema verification; no model/SDK recovery.
         return {'task_id':task_id,'revision':task['revision'],
             'snapshot_sha256':task['checkpoint']['snapshot_sha256']}
 
@@ -80,9 +80,19 @@ class MonitorDelivery(CandidateDelivery):
                 origin_plan=None
             else:
                 plan_id=identity(control['plan_id'],32);plan=object_at(db,'plan',plan_id)
-                require(plan['view']['status']=='consumed' and plan['view']['run_id']==run_id,
+                from .monitor_candidate_retry import current_run
+                require(plan['view']['status']=='consumed' and current_run(db,root,plan_id,plan)==run_id,
                         '原方案尚未新审批或不是此候选')
                 origin_plan={'plan_id':plan_id,'file_sha256':plan['file_sha']}
+                if plan['view']['run_id']!=run_id:
+                    latest = next(json.loads(body) for (body,) in db.execute(
+                        "SELECT body FROM objects WHERE kind='monitor_approved_candidate_retry'") if json.loads(body)['run_id']==run_id)
+                    job = object_at(db,'job',latest['job_id'])
+                    require(latest['control_sha256']==fingerprint(control) and latest['monitor_id']==self.mid
+                            and latest['event_id']==self.eid and link=={'task_id':latest['task_id']}
+                            and job.get('action')=='retry_approved_plan' and job.get('status')=='finished'
+                            and job['signature']==latest['signature'] and job['result']=={'run_id':run_id,'workflow_status':'candidate_ready'},
+                            '原方案重试来源或作业回执不符')
         record,record_sha=read_json(directory/'run.json')
         require(record.get('run_id')==run_id and record.get('source_repo')==str(source.root)
             and record.get('base_sha')==event['sha'] and record.get('policy')==json.loads(json.dumps(asdict(policy)))

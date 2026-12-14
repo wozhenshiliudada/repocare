@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_gateway_parser(sub)
     mcp = sub.add_parser('mcp',help='Expose scoped RepoCare tools over local stdio MCP')
     mcp.add_argument('--home',type=Path)
+    mcp.add_argument('--delegate',action='store_true',help='Enable maintenance and scoped approval through a trusted MCP client')
     mcp.add_argument('--allow-plan',action='store_true',help='Allow new proposals through an already authorized workspace; no approval or publishing tools')
     setup = sub.add_parser('setup-check', help='本地安装与明确模型配置自检；不联网、不调用模型')
     setup.add_argument('--provider-config', type=Path,
@@ -229,6 +230,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == 'mcp':
             from .mcp_server import main as mcp_main
             options=(['--home',str(args.home)] if args.home else [])+(['--allow-plan'] if args.allow_plan else [])
+            if args.delegate:
+                options.append('--delegate')
             return mcp_main(options)
         if args.command == 'setup-check':
             from .service_readiness import ServiceReadiness

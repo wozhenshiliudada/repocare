@@ -118,14 +118,22 @@ export function taskSituation(state,selection){
   const monitor=exact(state?.monitors,row=>row.id===selection.monitor_id);
   const event=exact(monitor?.events,row=>row.id===id);
   if(!event)return situation(kind,id,'record_unknown');
-  const prep=event.root_preparation;
+  // Preparation refines generic event outcomes only. A later controller
+  // outcome (or invalid journal) must not be hidden by an older baseline.
+  const recorded=event.display_status||event.status;
+  const mayShowPreparation=!event.root_execution&&!event.display_status&&['blocked','healthy','ci_attention'].includes(recorded);
+  const preparation=event.root_preparation?.status||
+   (['evidence_review','environment_blocked','scope_review'].includes(event.ci_preparation?.status)?event.ci_preparation.status:null);
+  const historical=event.root_preparation_historical||mayShowPreparation&&!event.root_preparation&&event.ci_diagnosis_historical;
+  const scopeBlocked=event.root_preparation?.status==='reproduced'&&event.root_preparation.scope_compilation?.status==='needs_investigation';
   const dispatchBlocked=event.model_dispatch?.status==='blocked_no_replay';
-  const status=event.root_preparation_historical?'stale':
-   event.root_execution?event.display_status||(dispatchBlocked&&event.root_execution.status)||event.status:
-   prep?.status==='reproduced'&&prep.scope_compilation?.status==='needs_investigation'?'repair_scope_blocked':
-   dispatchBlocked?'blocked_no_replay':prep?.status||event.display_status||event.status;
+  const status=historical?'stale':event.display_status?recorded:
+   event.root_execution?(dispatchBlocked&&event.root_execution.status)||recorded:
+   scopeBlocked?'repair_scope_blocked':dispatchBlocked?'blocked_no_replay':
+   mayShowPreparation&&preparation?
+   (recorded==='ci_attention'&&preparation==='baseline_passes'?'ci_attention':preparation):recorded;
   let projected=status;
-  if(status!=='stale'&&!event.root_execution&&event.validation){
+  if(status!=='stale'&&mayShowPreparation&&event.validation){
    const validation=event.validation,resume=validation.resume;
    projected=resume?.status==='started'?'validation_preparing':
     resume?.status==='interrupted_no_replay'?'validation_preparation_interrupted':
@@ -133,7 +141,10 @@ export function taskSituation(state,selection){
     ({started:'validation_proposing',awaiting_validation_review:'validation_review',accepted:'validation_accepted',
       interrupted_no_replay:'validation_interrupted',clarification_needed:'validation_clarification',rejected:'validation_rejected'}[validation.status]||status);
   }
-  const result=situation(kind,id,projected,descriptions[projected]);result.monitor_id=monitor.id;result.page='events';return result;
+  const description=projected==='ci_attention'&&event.root_preparation?.status==='baseline_passes'?
+   ['CI 需要关注','本地所选基线检查通过；远端 CI 仍有需要关注的结果，不能据此认定修复已交付。',
+    '核对本事件的准确 CI 工作流、失败步骤与原调查记录；本地通过不替代远端核验。','events']:descriptions[projected];
+  const result=situation(kind,id,projected,description);result.monitor_id=monitor.id;result.page='events';return result;
  }
  const records=matches(kind==='run'?state?.runs:kind==='plan'?state?.plans:[],
   row=>(kind==='run'?row.run_id:row.id)===id);

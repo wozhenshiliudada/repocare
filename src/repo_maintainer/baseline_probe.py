@@ -6,6 +6,7 @@ import uuid
 
 from .git import RepositoryGateway
 from .integration import fingerprint as execution_fingerprint
+from .maintenance_limits import LIMITS
 from .models import SafetyError, digest
 from .pi_revision import encoded, snapshot_digest, test_focus
 from .recovery import operation_lock, unlinked
@@ -19,12 +20,13 @@ from .workspace_inventory import inventory
 def scope_for(repository, issue, policy):
     policy.validate_scope()
     require(1 <= len(policy.allowed_tests) <= 5, 'Preflight supports 1..5 fixed test commands')
-    require(1 <= len(policy.allowed_paths) + len(policy.readonly_paths) <= 20, 'Preflight Pi source limit is 20 files')
+    require(len(policy.allowed_paths) + len(policy.readonly_paths) <= LIMITS['source_context_max_files'],
+            'Preflight Pi source count exceeds the configured file limit')
     before = repository.snapshot()
     repository.require_clean(before)
     for path in (*policy.allowed_paths, *policy.readonly_paths):
         data = repository.read(path)
-        require(len(data) <= 100000, 'Preflight Pi source exceeds 100000 bytes')
+        require(len(data) <= LIMITS['source_file_max_bytes'], 'Preflight Pi source exceeds the configured byte limit')
         data.decode('utf-8')
     return {'schema_version': 1, 'purpose': 'test_only_baseline',
             'repository': str(repository.root), 'common_dir': str(repository.common_dir),

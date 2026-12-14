@@ -74,9 +74,10 @@ class _DeadlineStream:
 
 
 class CiHttpTransport:
-    def __init__(self, connection, *, policy=None, https_factory=None):
+    def __init__(self, connection, *, policy=None, https_factory=None, retry_metadata_timeout=False):
         self.connection = connection
         self.policy = policy or CiDownloadPolicy()
+        self.retry_metadata_timeout = retry_metadata_timeout
         self.https_factory = https_factory or (lambda host, timeout:
             http.client.HTTPSConnection(host, timeout=timeout))
 
@@ -218,7 +219,16 @@ class CiHttpTransport:
     def get_json(self, path, budget):
         self._path(path)
         token = self._token(budget)
-        data, link = self._exchange('api.github.com', path, self._headers(token), budget)
+        headers = self._headers(token)
+        try:
+            data, link = self._exchange('api.github.com', path, headers, budget)
+        except CiReadError as error:
+            if error.code != 'timeout' or not self.retry_metadata_timeout or budget.metadata_timeout_retried:
+                raise
+            # One retry shared by the entire observation, using its original deadline and request allowance.
+            budget.begin_request()
+            budget.metadata_timeout_retried = True
+            data, link = self._exchange('api.github.com', path, headers, budget)
         return CiJsonPage(data, self._next(link, path), (token,))
 
     def get_log(self, path, budget):

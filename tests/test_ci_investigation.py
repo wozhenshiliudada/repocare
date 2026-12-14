@@ -101,6 +101,31 @@ class CiInvestigationTests(unittest.TestCase):
         r=self.run_bridge()
         self.assertEqual(r['authority']['next_step'],'review_environment_or_missing_ci_evidence')
         self.assertFalse(r['authority']['repair_authorized'])
+        self.assertIsNotNone(r['ci_evidence']['no_steps_observation'])
+
+    def test_no_steps_observation_requires_complete_empty_inventory_and_no_log(self):
+        from repo_maintainer.ci_repair import no_steps_observation
+        p=self.reader.observe(self.spec['github_url'],101,1)
+        self.assertIsNone(no_steps_observation(p))
+        p['jobs'][0]['steps']=[]
+        self.assertIsNotNone(no_steps_observation(p))
+        second=copy.deepcopy(p['jobs'][0]);second['id']=202
+        p['jobs'].append(second);p['coverage'].update(total_jobs=2,captured_jobs=2)
+        proof=no_steps_observation(p);p['jobs'].reverse()
+        self.assertEqual(proof,no_steps_observation(p))
+        mutations=[lambda x:x.update(evidence_status='partial'),
+            lambda x:x['coverage'].update(has_next=True),
+            lambda x:x['coverage'].update(steps_truncated=True),
+            lambda x:x['coverage'].update(total_jobs=None),
+            lambda x:x['coverage'].update(captured_jobs=0),
+            lambda x:x['errors'].append({'stage':'log','code':'timeout'}),
+            lambda x:x.update(log={'status':'blocked'}),
+            lambda x:x['jobs'][0].update(status='queued'),
+            lambda x:x['jobs'][0].update(head_sha='b'*40),
+            lambda x:x['run'].update(status='in_progress')]
+        for mutate in mutations:
+            q=copy.deepcopy(p);mutate(q)
+            with self.subTest(mutate=mutate):self.assertIsNone(no_steps_observation(q))
 
     def test_partial_log_failure_does_not_become_test_failure_or_auto_permission(self):
         from repo_maintainer.ci_transport import CiReadError
@@ -110,6 +135,31 @@ class CiInvestigationTests(unittest.TestCase):
         self.assertEqual(r['ci_evidence']['evidence_status'],'partial')
         self.assertEqual(r['ci_evidence']['errors'][-1]['code'],'timeout')
         self.assertFalse(r['report']['coverage']['reproduction_performed'])
+
+    def test_live_inventory_recheck_distinguishes_missing_evidence_from_changed_jobs(self):
+        from repo_maintainer.ci_repair import no_steps_observation, verify_current_no_steps
+        packet = self.reader.observe(self.spec['github_url'], 101, 1)
+        packet['jobs'][0]['steps'] = []
+        pin = {'run_id': 101, 'attempt': 1, 'repository_id': packet['repository']['id'],
+               'head_sha': self.repo.head, 'no_steps_sha256': no_steps_observation(packet)['sha256']}
+        with patch('repo_maintainer.ci_repair.verify_current_failure'), patch.object(
+                CiEvidenceReader, 'observe', return_value=packet):
+            verify_current_no_steps(None, self.spec, pin)
+            packet['errors'] = [{'code': 'timeout', 'stage': 'jobs', 'message': 'secret-fixture'}]
+            with self.assertRaisesRegex(SafetyError, 'jobs/timeout') as caught:
+                verify_current_no_steps(None, self.spec, pin)
+            self.assertNotIn('secret-fixture', str(caught.exception))
+            packet['errors'] = []
+            packet['evidence_status'] = 'partial'
+            with self.assertRaisesRegex(SafetyError, '未取得完整'):
+                verify_current_no_steps(None, self.spec, pin)
+            packet['evidence_status'] = 'ready'
+            packet['jobs'][0]['id'] += 1
+            with self.assertRaisesRegex(SafetyError, '已变化'):
+                verify_current_no_steps(None, self.spec, pin)
+            packet['jobs'][0]['steps'] = [{'status': 'completed'}]
+            with self.assertRaisesRegex(SafetyError, '已出现执行步骤'):
+                verify_current_no_steps(None, self.spec, pin)
 
     def test_source_or_authority_drift_at_end_discards_the_report(self):
         def guard():

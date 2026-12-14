@@ -289,7 +289,8 @@ test('the model consent shows original consumption and is disabled before checki
 
 test('the monitor displays the original completed run instead of its earlier planning intent',()=>{
  const html=render(RootMonitorPreparation,{event:{display_status:'candidate_ready',root_execution:{status:'awaiting_approval'},root_preparation:{status:'reproduced',base_sha:'fixed'}}});
- assert.match(html,/本次修复状态：candidate_ready/);assert.doesNotMatch(html,/本次修复状态：awaiting_approval/);
+ assert.match(html,/本次修复状态：候选已验证/);assert.doesNotMatch(html,/本次修复状态：等待审批/);
+ assert.doesNotMatch(html,/修复需要本次单独确认/);
 });
 
 
@@ -330,6 +331,16 @@ test('monitor continuation has separate consent for new paid work, safe abort an
  assert.match(html,/确认关联原结果/);assert.match(html,/不重新请求模型或测试/);assert.doesNotMatch(html,/确认新一轮接续/);
  html=render(MonitorContinuationControls,{p:props(make({status:'needs_inspection',message:'原进程仍在运行'})),event});
  assert.match(html,/原进程仍在运行/);assert.doesNotMatch(html,/批准中止已核验候选|确认关联原结果|确认新一轮接续/);
+});
+
+test('monitor continuation opens with no read renewal deadline or approval',()=>{
+ const event={monitor_id:'m',id:'e',sha:'base',root_execution:{status:'failed_no_replay'}};
+ const p={hub:{jobs:[],monitors:[{id:'m'}]},request:()=>{throw Error('render sent a renewal');},refresh:()=>{}};
+ const html=render(MonitorContinuationControls,{p,event});
+ assert.match(html,/原任务调查读取续期/);
+ assert.match(html,/<input type="datetime-local" value=""\/>/);
+ assert.match(html,/disabled=""[^>]*>核对原读取范围和已用额度/);
+ assert.doesNotMatch(html,/批准读取续期|checked=""/);
 });
 
 test('stale monitor continuation receipts cannot keep a paid confirmation visible',()=>{

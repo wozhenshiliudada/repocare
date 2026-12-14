@@ -1,4 +1,5 @@
 """Independently reconstruct Pi's exact snapshot replacements before accepting a plan."""
+from .maintenance_limits import LIMITS
 from .models import SafetyError
 
 EDIT_PROTOCOL = "exact-replacements-v1"
@@ -36,6 +37,6 @@ def verify_materialized_plan(data: dict, files: list[dict]) -> None:
         materialized = original
         for start, end, new in reversed(ranges):
             materialized = materialized[:start] + new + materialized[end:]
-        require(materialized != original and len(materialized.encode("utf-8")) <= 100000)
+        require(materialized != original and len(materialized.encode("utf-8")) <= LIMITS['source_file_max_bytes'])
         require(isinstance(edit, dict) and set(edit) == {"path", "before_sha256", "content"})
         require(edit == {"path": name, "before_sha256": source["before_sha256"], "content": materialized})

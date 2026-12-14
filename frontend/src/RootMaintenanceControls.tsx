@@ -6,6 +6,7 @@ import {latestResult,sameBinding} from './operation-model.mjs';
 import {TestTable} from './EvidenceView';
 import {CiMonitorDiagnosis} from './CiMonitorDiagnosis';
 import {MonitorValidationControls} from './MonitorValidationControls';
+import {statusLabel} from './workbench-model.mjs';
 type Data=Record<string,any>;
 const lines=(text:string)=>text.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
 const names:Data=uiLabels({unittest:'Python unittest 测试',pytest:'Python pytest 测试','node-native':'Node 内置测试'});
@@ -76,13 +77,13 @@ export function RootMonitorPreparation({event,p}:{event:Data;p?:Props}){
  const value=event.root_preparation;if(!value)return controls||null;
  return <>{controls}<section aria-label={ui("目录维护检查结果")} className="inline-notice"><h3>{ui("目录维护检查")}</h3>
   {value.status==='reproduced'?(value.scope_compilation?.status!=='needs_investigation'&&event.model_dispatch?.status!=='blocked_no_replay'&&
-    <p>{event.model_observation?ui("已复现测试失败；自动修复以当前模型授权与原运行回执为准。"):ui("已复现测试失败；修复需要本次单独确认。")}</p>):
+    <p>{event.root_execution?ui("修改前基线已复现失败；当前修复进展以原运行回执为准。","The pre-change baseline reproduced the failure. Current repair progress comes from the original run receipt."):event.model_observation?ui("已复现测试失败；自动修复以当前模型授权与原运行回执为准。"):ui("已复现测试失败；修复需要本次单独确认。")}</p>):
     <p>{value.message||ui("检查未完成，原记录保留，不会自动重放。")}</p>}
   {event.root_preparation_historical&&<p>{ui("CI 已变化；这份检查属于此前固定版本的证据。")}</p>}
   {value.status==='interrupted_no_replay'&&<p>{ui("上次操作中断；不会自动重做安装、测试或模型请求。")}</p>}
   {event.root_preparation_history?.length>0&&<p>{ui("保留了 ")}{event.root_preparation_history.length}{ui(" 份旧规则下的检查记录。")}</p>}
   <p>{ui("源码 ")}<code>{value.base_sha}</code>{ui("；基线阶段模型请求 ")}{value.model_requests||0}。</p>
-  {event.root_execution&&<p>{ui("本次修复状态：")}{event.display_status||event.root_execution.status}{ui("。方案、候选测试与实际消费以原运行报告为准；中断与失败不会重放。")}</p>}
+  {event.root_execution&&<p>{ui("本次修复状态：")}{statusLabel(event.display_status||event.root_execution.status)}{ui("。方案、候选测试与实际消费以原运行报告为准；中断与失败不会重放。")}</p>}
   {value.ci_diagnosis&&<CiMonitorDiagnosis event={{ci_diagnosis:value.ci_diagnosis,ci_diagnosis_historical:event.root_preparation_historical}}/>}
   {value.environment?.checks?.map((c:Data)=><div key={c.id}><p>{c.title} · {(c.sources||[]).join('、')}</p><details><summary>{ui("查看所选检查详情")}</summary><code>{JSON.stringify(c.argv)}</code></details></div>)}
   {(value.environment?.blockers||[]).map((v:string,i:number)=><p key={i}>{v}</p>)}

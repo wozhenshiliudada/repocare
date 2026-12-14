@@ -9,6 +9,88 @@ from .store import redact
 FAILURES={'failure','timed_out','action_required'}
 
 
+def no_steps_observation(packet):
+    """A complete empty execution inventory, never a cloud success or code fault.
+
+    Missing/partial metadata, any step (even skipped/successful), any log attempt,
+    and unfinished jobs retain the original conservative CI review path.
+    """
+    coverage=packet.get('coverage',{});jobs=packet.get('jobs');run=packet.get('run') or {}
+    valid=(packet.get('evidence_status')=='ready' and packet.get('errors')==[]
+        and packet.get('log') is None and isinstance(jobs,list)
+        and type(coverage.get('total_jobs')) is int and coverage['total_jobs']==len(jobs)
+        and coverage.get('captured_jobs')==len(jobs) and coverage.get('has_next') is False
+        and coverage.get('omitted_jobs')==0 and coverage.get('steps_truncated') is False
+        and run.get('status')=='completed' and run.get('conclusion') in FAILURES
+        and all(j.get('status')=='completed' and j.get('steps')==[]
+            and j.get('head_sha')==run.get('head_sha') and j.get('run_id')==run.get('id')
+            and j.get('run_attempt')==run.get('attempt') for j in jobs))
+    if not valid:return None
+    core={'kind':'complete-ci-without-steps-v1','repository':packet.get('repository'),
+        'run':{k:run.get(k) for k in ('id','attempt','workflow_id','head_sha','status','conclusion')},
+        'job_ids':sorted(j['id'] for j in jobs), 'coverage':coverage,
+        'cloud_status':'evidence_review','remote_ci_verified':False}
+    return {**core,'sha256':fingerprint(core)}
+
+
+def local_no_steps_binding(diagnosis,spec,event):
+    """Return an exact cloud-review pin only for a separately reproduced local task."""
+    slug,_=github_url(spec['github_url']);e=diagnosis.get('ci_evidence',{})
+    proof=e.get('no_steps_observation');run=e.get('run') or {};repo=e.get('repository') or {}
+    # The reader-produced proof describes a complete absence of execution, not
+    # merely an empty failed-step projection or unavailable logs.
+    valid_summary=(isinstance(proof,dict) and proof.get('sha256')==fingerprint({k:v for k,v in proof.items() if k!='sha256'})
+        and proof.get('kind')=='complete-ci-without-steps-v1'
+        and proof.get('repository')==repo
+        and proof.get('run')=={k:run.get(k) for k in ('id','attempt','workflow_id','head_sha','status','conclusion')}
+        and proof.get('coverage')==e.get('coverage') and e.get('evidence_status')=='ready'
+        and e.get('errors')==[] and e.get('failed_steps')==[]
+        and e.get('log_requested') is False and e.get('log_status')=='not_requested')
+    valid_identity=(repo.get('slug','').casefold()==slug.casefold()
+        and run.get('head_sha')==event['sha']
+        and run.get('status')=='completed' and run.get('conclusion') in FAILURES
+        and all(type(n) is int and 0<n<=2**53-1 for n in
+                (repo.get('id'),run.get('id'),run.get('attempt'),run.get('workflow_id'))))
+    valid_event=(diagnosis.get('status')=='investigated' and diagnosis.get('base_sha')==event['sha']
+        and diagnosis.get('scope_sha256')==fingerprint(spec)
+        and diagnosis.get('selection')=={'repository':slug,'run_id':run.get('id'),'attempt':run.get('attempt')}
+        and diagnosis.get('selection_sha256')==fingerprint([slug.casefold(),event['sha'],run.get('id'),run.get('attempt')])
+        and not event.get('ci_error')
+        and any(r.get('id')==run.get('id') and r.get('attempt')==run.get('attempt') for r in event['ci_failures']))
+    if not (valid_summary and valid_identity and valid_event):
+        return None
+    return {'repository':slug,'repository_id':repo['id'],'head_sha':event['sha'],
+        'run_id':run['id'],'attempt':run['attempt'],'workflow_id':run['workflow_id'],
+        'no_steps_sha256':proof['sha256'],'cloud_status':'evidence_review',
+        'remote_ci_verified':False,'diagnosis_sha256':fingerprint(diagnosis)}
+
+
+def verify_current_no_steps(connection,spec,pin):
+    """Re-read exact current metadata before repair; newly available steps block it."""
+    from .ci_evidence import CiEvidenceReader
+    from .ci_http import CiHttpTransport
+    from .ci_transport import CiReadError
+    from .models import SafetyError
+    verify_current_failure(connection,spec,pin)
+    packet=CiEvidenceReader(CiHttpTransport(connection, retry_metadata_timeout=True),synthetic=False).observe(
+        spec['github_url'],pin['run_id'],pin['attempt'],
+        expected_repository_id=pin['repository_id'],expected_head_sha=pin['head_sha'])
+    if packet.get('errors'):
+        error = packet['errors'][0]
+        stage = error.get('stage')
+        if stage not in ('repository', 'run', 'jobs', 'steps', 'result'):
+            stage = 'metadata'
+        code = CiReadError(error.get('code')).code
+        raise SafetyError(f'GitHub CI 清单复核受阻（{stage}/{code}）。保留原记录，待重新核验。')
+    require(packet.get('evidence_status') == 'ready', '未取得完整 CI 执行清单，待重新核验。')
+    require(not any(job.get('steps') for job in packet.get('jobs', [])),
+        'CI 已出现执行步骤，请核查本次执行结果后重新审批。')
+    proof=no_steps_observation(packet)
+    require(proof, '未取得完整的 CI 无步骤观察，待重新核验。')
+    require(proof['sha256']==pin['no_steps_sha256'],
+        'CI 执行清单已变化，请核查本次运行后重新审批。')
+
+
 def failure_binding(diagnosis,spec,event):
     """Pure validation of original reader output, not a repair/CI-success grant."""
     slug,_=github_url(spec['github_url']);head=event['sha']

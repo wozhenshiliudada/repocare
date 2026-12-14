@@ -111,7 +111,11 @@ def discover_environment(repository, head_sha, read_roots, *, investigation=None
                         blocked.append('Unsupported pyproject dependency; review required')
                     else:
                         requirements.append(value)
-                if project.get('dynamic'):
+                # Checks import the source tree directly. Version and description
+                # need a build backend only when producing distribution metadata.
+                dynamic = project.get('dynamic', [])
+                if not isinstance(dynamic, list) or any(
+                        field not in ('version', 'description') for field in dynamic):
                     blocked.append('Dynamic project metadata requires a separately approved build')
             except (ValueError, TypeError, AttributeError):
                 blocked.append('Cannot parse pyproject.toml')
@@ -272,6 +276,46 @@ def classify(result):
     return {**result, 'category': status, 'tests_run': count}
 
 
+def python_executable_binding(granted, launcher, original=None):
+    granted_sha = digest(unlinked(Path(granted)).read_bytes())
+    launcher_sha = digest(unlinked(Path(launcher)).read_bytes())
+    pins = {'runtime_executable_sha256': granted_sha, 'venv_executable_sha256': launcher_sha}
+    if original is not None:
+        require(granted_sha == original.get('runtime_executable_sha256'), 'Original granted Python executable changed')
+        if 'venv_executable_sha256' in original.get('runtime', {}):
+            require(launcher_sha == original['runtime']['venv_executable_sha256'], 'Original venv executable changed')
+            return pins
+        if 'venv_executable_sha256' not in original:
+            # A legacy receipt pinned both roles to the same bytes. Keep its original fingerprint.
+            require(launcher_sha == granted_sha,
+                    'Legacy environment cannot verify this venv executable; repeat candidate verification in a new run')
+            return {'runtime_executable_sha256': granted_sha}
+        require(launcher_sha == original['venv_executable_sha256'], 'Original venv executable changed')
+    return pins
+
+
+def windows_machine(observed):
+    """Corroborate the venv's machine value even when CPython's WMI query returns empty."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    query = getattr(kernel, 'IsWow64Process2', None)
+    if query is None:  # Older Windows versions only supply the runtime observation.
+        require(observed, 'Windows processor architecture unavailable; repeat environment verification')
+        return observed
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT)]
+    query.restype = wintypes.BOOL
+    process_type, native_type = wintypes.USHORT(), wintypes.USHORT()
+    require(query(wintypes.HANDLE(-1), ctypes.byref(process_type), ctypes.byref(native_type)),
+            'Windows native processor architecture unavailable; repeat environment verification')
+    names = {0x014c: 'x86', 0x8664: 'AMD64', 0x01c0: 'ARM', 0x01c4: 'ARM', 0xaa64: 'ARM64', 0x0200: 'ia64'}
+    native = names.get(native_type.value)
+    require(native, 'Unrecognized Windows native processor architecture; repeat environment verification')
+    require(not observed or observed.casefold() == native.casefold(),
+            'Windows runtime processor architecture differs from the native system')
+    return native
+
+
 class TargetEnvironment:
     """Prepare only a controller-owned original worktree; keeps immutable runtime evidence."""
     def __init__(self, source, workspace, owner_dir, plan, grant):
@@ -428,18 +472,21 @@ class TargetEnvironment:
     def identity(self):
         self.verify_inputs()
         if self.plan['runtime'] == 'python':
+            executables = python_executable_binding(self.grant['python'], self.python,
+                                                    getattr(self, 'binding', None))
             value = json.loads(self.checked([self.python,'-I','-B','-c',
                 'import sys,sysconfig,json,platform,importlib.metadata as m; print(json.dumps({"version":sys.version,"platform":platform.platform(),"machine":platform.machine(),"executable":sys.executable,"site":sysconfig.get_path("purelib"),"packages":sorted((d.metadata["Name"],d.version) for d in m.distributions())}))']))
             python = unlinked(Path(self.python))
             site = unlinked(Path(value['site']))
             require(unlinked(Path(value['executable'])) == python
                     and site.is_relative_to(unlinked(self.root/'venv')), 'Prepared venv path differs')
-            previous_runtime = self.receipt.get('environment_binding', {}).get('runtime')
-            if previous_runtime is None or 'venv_executable_sha256' in previous_runtime:
-                # Windows venv uses a launcher distinct from the granted interpreter.
-                value.update(executable=str(python), site=str(site), venv_executable_sha256=digest(python.read_bytes()))
+            if os.name == 'nt':
+                value['machine'] = windows_machine(value['machine'])
+            previous = getattr(self, 'binding', {})
+            if 'venv_executable_sha256' in executables and 'venv_executable_sha256' not in previous:
+                value.update(executable=str(python), site=str(site),
+                             venv_executable_sha256=executables.pop('venv_executable_sha256'))
             dependencies = inventory(site)
-            executable = self.grant['python']
         else:
             value = {'node_version':self.checked([self.grant['node'],'--version']).strip()}
             original = self.receipt.get('environment_binding', {}).get('runtime', {})
@@ -449,8 +496,8 @@ class TargetEnvironment:
                              npm_cli_sha256=digest(unlinked(Path(self.grant['npm_cli'])).read_bytes()))
             node_modules = unlinked(self.workspace.root/'node_modules')
             dependencies = inventory(node_modules) if node_modules.exists() else {}
-            executable = self.grant['node']
-        return {'runtime':value, 'runtime_executable_sha256':digest(unlinked(Path(executable)).read_bytes()),
+            executables = {'runtime_executable_sha256': digest(unlinked(Path(self.grant['node'])).read_bytes())}
+        return {'runtime':value, **executables,
                 'dependencies_sha256':fingerprint(dependencies),
                 'inputs_sha256':fingerprint(self.plan['decision_inputs']), 'checks_sha256':fingerprint(self.plan['checks']),
                 'base_sha':self.plan['head_sha'], 'grant_sha256':self.grant['grant_sha256']}

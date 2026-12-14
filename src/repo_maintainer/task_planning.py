@@ -49,12 +49,16 @@ class TaskPlanner:
                 'Original controller read authority cannot change')
         self.controller_read_scope=config
 
-    def restore_controller_read_scope(self, original_task_id=None):
+    def restore_controller_read_scope(self, original_task_id=None, *, db=None):
         if self.controller_read_scope is None:return
         config=self.controller_read_scope
         if original_task_id is not None:
             self.store.directory(original_task_id)  # Validate the original ID, no allocation.
-            record=self.registry.load(KIND).get(original_task_id)
+            if db is None:
+                record=self.registry.load(KIND).get(original_task_id)
+            else:
+                from .monitor_history import object_at
+                record=object_at(db,KIND,original_task_id)
             require(record is not None,'Original Pi task is missing; cannot grant replacement reads')
             context=record['context']
             if context.get('purpose')!='repair-investigation-v1':
@@ -89,7 +93,7 @@ class TaskPlanner:
                     max_calls=self.investigation_config['max_calls'],
                     max_output_bytes=self.investigation_config['max_output_bytes'])
 
-    def _ensure_investigation(self, task_id, scope):
+    def _ensure_investigation(self, task_id, scope, *, existing_only=False):
         if self.investigation_config is None:
             self.investigation = self.investigation_expiry = self.investigation_scope_sha256 = None
             return
@@ -103,9 +107,10 @@ class TaskPlanner:
                     'Existing investigation scope differs from the explicit controller request')
             expires_at = stored['expires_at']
         else:
+            require(not existing_only, 'Original Native investigation grant is missing')
             expires_at = (datetime.now(timezone.utc) +
                           timedelta(seconds=self.investigation_config['ttl_seconds'])).isoformat()
-        digest = broker.register(**self._investigation_scope_args(task_id, scope, expires_at))
+        digest = broker.register(**self._investigation_scope_args(task_id, scope, expires_at), existing_only=existing_only)
         self.investigation, self.investigation_expiry = broker, expires_at
         self.investigation_scope_sha256 = digest
 
@@ -116,7 +121,7 @@ class TaskPlanner:
         require(self.investigation is not None and self.investigation_expiry is not None
                 and self.investigation_scope_sha256 is not None, 'Missing original investigation scope')
         digest = self.investigation.register(
-            **self._investigation_scope_args(task_id, scope, self.investigation_expiry))
+            **self._investigation_scope_args(task_id, scope, self.investigation_expiry), existing_only=True)
         require(digest == self.investigation_scope_sha256, 'Original investigation scope changed')
 
     def current_scope(self, issue):
@@ -150,29 +155,69 @@ class TaskPlanner:
         if self.maintenance:
             self.maintenance.verify_task(record['task_id'], issue)
         with self.store.lease(record['task_id'], scope, record['revision']) as lease:
-            lease.descriptor()  # Strict full-file verification, no prompt/model/reservation.
+            lease.descriptor(historical=True)  # Strict full-file verification, no prompt/model/reservation.
         return {'task_id': record['task_id'], 'revision': record['revision']}
 
-    def begin(self, issue, reference=None, feedback=None, feedback_guard=None):
-        self.restore_controller_read_scope(reference['task_id'] if reference is not None else None)
+    def pristine(self, task_id, issue, db, *, historical=False):
+        """Read a never-entered task without creating a scope, lease or checkpoint."""
+        self.restore_controller_read_scope(task_id, db=db)
         scope, context = self.current_scope(issue)
-        if reference is None:
-            record = self.store.allocate(scope, context)
+        record = self.store._load(task_id, scope, db=db)
+        require(record['revision'] == 0 and record['checkpoint'] is None and record['context'] == context,
+                'Original Native task is no longer empty')
+        directory = self.store.directory(task_id)
+        require(directory.is_dir() and not any(directory.iterdir()),
+                'Original Native has files or a turn lease; inspect the earlier turn')
+        journal_hash = None
+        renewal = None
+        if self.investigation_config:
+            broker = TaskInvestigation(self.registry, RepositoryGateway(self.source), task_id)
+            investigation = broker._record(db,historical=historical)
+            from .investigation_renewal import history
+            renewal,_ = history(db,investigation)
+            bound = investigation['scope']
+            original = self._investigation_scope_args(task_id, scope, bound['expires_at'])
+            require(all(bound[key] == (list(val) if key == 'read_roots' else val)
+                        for key,val in original.items())
+                    and investigation['calls'] == investigation['scan_bytes'] == investigation['output_bytes'] == 0
+                    and not investigation['read_paths'] and not investigation['receipts'],
+                    'Original Native investigation changed or was already used')
+            journal_hash = fingerprint(investigation)
         else:
-            require(isinstance(reference, dict) and set(reference) == {'task_id', 'revision'}, 'Invalid Pi continuation reference')
-            record = self.store._load(reference['task_id'], scope)
-            require(record['revision'] == reference['revision'] and record['revision'] > 0,
-                    'Pi task checkpoint changed after continuation review')
-        self._ensure_investigation(record['task_id'], scope)
+            require(not db.execute("SELECT 1 FROM objects WHERE kind='task_investigation' AND id=?",
+                                   (task_id,)).fetchone(), 'Unexpected investigation on original Native task')
+        return record, {'task_id':task_id,'task_sha256':fingerprint(record),'investigation_sha256':journal_hash,
+                        **({'renewal_sha256':renewal} if renewal else {})}
+
+    def begin(self, issue, reference=None, feedback=None, feedback_guard=None, *, pristine=None):
+        if pristine is not None:
+            require(reference is None and feedback is None and feedback_guard is None,
+                    'Original empty Native permit cannot be combined with checkpoint continuation')
+            with self.registry.transaction() as db:
+                record, pin = self.pristine(pristine['task_id'], issue, db)
+                require(all(pristine.get(k) == v for k,v in pin.items()),'Original Native changed after review')
+            scope = record['scope']
+        else:
+            self.restore_controller_read_scope(reference['task_id'] if reference is not None else None)
+            scope, context = self.current_scope(issue)
+            if reference is None:
+                record = self.store.allocate(scope, context)
+            else:
+                require(isinstance(reference, dict) and set(reference) == {'task_id', 'revision'}, 'Invalid Pi continuation reference')
+                record = self.store._load(reference['task_id'], scope)
+                require(record['revision'] == reference['revision'] and record['revision'] > 0,
+                        'Pi task checkpoint changed after continuation review')
+        self._ensure_investigation(record['task_id'], scope, existing_only=pristine is not None)
         self.identity, self.scope = record['task_id'], scope
+        continuing = reference is not None or pristine is not None
         if self.experience:
-            self.experience.begin(self.identity, issue, reference is not None)
+            self.experience.begin(self.identity, issue, continuing)
         if self.knowledge:
-            self.knowledge.begin(self.identity, issue, reference is not None)
+            self.knowledge.begin(self.identity, issue, continuing)
         if self.compaction:
-            self.compaction.begin(record,reference is not None)
+            self.compaction.begin(record,continuing)
         if self.maintenance:
-            self.maintenance.begin(self.identity,issue,reference is not None)
+            self.maintenance.begin(self.identity,issue,continuing)
         require(feedback is None or (reference is not None and callable(feedback_guard) and
                 feedback.get('task_id') == self.identity), 'Failure feedback needs a verified same-task continuation')
         self.feedback, self.feedback_guard = feedback, feedback_guard

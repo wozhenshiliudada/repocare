@@ -65,6 +65,106 @@ class MonitorExecutionTests(unittest.TestCase):
         self.assertEqual(before,self.view())
         self.assertEqual(fixture.CountingProvider.calls,0)
 
+    def test_failed_before_session_requires_fresh_single_use_first_plan(self):
+        identity, event = self.prepare()
+        monitor = self.hub.monitor
+        registry = monitor.registries[identity]
+        with patch.object(monitor.execution, 'session', side_effect=SafetyError('synthetic failed GET')):
+            with self.assertRaisesRegex(SafetyError, 'synthetic failed GET'):
+                self.execute(self.repair_preview(identity,event))
+        old = registry.load('event')[event['id']]['root_execution']
+        self.assertEqual(old['status'], 'failed_no_replay')
+        query = {'monitor_id':identity,'event_id':event['id'],'run_id':None,'mode':'approval'}
+        inspect = lambda: self.worker(monitor.continuation.inspect,query)
+        fresh = inspect()
+        self.assertEqual(fresh['preview']['status'], 'first_plan_available')
+        self.assertEqual(registry.budget()['requests_used'],0)
+        root = monitor.root/identity/'r'/event['id']
+        self.assertFalse(root.exists())
+        root.mkdir(parents=True)
+        with self.assertRaises(SafetyError): inspect()
+        root.rmdir()
+        unknown = monitor.root/identity/'task-sessions'/'orphan'
+        unknown.mkdir(parents=True)
+        with self.assertRaises(SafetyError): inspect()
+        unknown.rmdir()
+        with self.assertRaises(SafetyError):
+            self.worker(monitor.continuation.start,{**fresh,'confirmed':False})
+        with patch.object(monitor.execution, 'session', side_effect=SafetyError('second synthetic failed GET')):
+            with self.assertRaisesRegex(SafetyError, 'second synthetic failed GET'):
+                self.worker(monitor.continuation.start,{**fresh,'confirmed':True})
+        with self.assertRaises(SafetyError):
+            self.worker(monitor.continuation.start,{**fresh,'confirmed':True})
+        previous = registry.load('monitor_continuation')
+        fresh = inspect()
+        self.assertEqual(fresh['preview']['head']['id'],next(iter(previous)))
+        self.assertNotEqual(fresh['preview']['intent_sha256'],fresh['preview']['root_intent_sha256'])
+        result = self.worker(monitor.continuation.start,{**fresh,'confirmed':True})
+        self.assertEqual(result['status'],'awaiting_approval')
+        self.assertEqual(registry.load('event')[event['id']]['root_execution'],old)
+        self.assertEqual(registry.budget()['requests_used'],2)
+        with self.assertRaises(SafetyError):
+            self.worker(monitor.continuation.start,{**fresh,'confirmed':True})
+        self.assertEqual(fixture.CountingProvider.calls,1)
+        rows = registry.load('monitor_continuation')
+        self.assertEqual(len(rows),2)
+        self.assertEqual(rows[next(iter(previous))],next(iter(previous.values())))
+
+    def test_unused_terminal_intent_cannot_ignore_unknown_or_settled_new_attempt(self):
+        identity,event = self.prepare()
+        monitor = self.hub.monitor
+        registry = monitor.registries[identity]
+        with patch.object(monitor.execution,'session',side_effect=SafetyError('fixture before session')):
+            with self.assertRaises(SafetyError):
+                self.execute(self.repair_preview(identity,event))
+        query = {'monitor_id':identity,'event_id':event['id'],'run_id':None,'mode':'approval'}
+        receipt = self.worker(monitor.continuation.inspect,query)
+        attempt,_ = self.worker(registry.reserve,1)
+        with self.assertRaises(SafetyError):
+            self.worker(monitor.continuation.start,{**receipt,'confirmed':True})
+        self.worker(lambda:registry.settle(attempt,{'requests':0},success=True))
+        with self.assertRaises(SafetyError):
+            self.worker(monitor.continuation.inspect,query)
+        self.assertFalse(registry.load('monitor_continuation'))
+        self.assertEqual(fixture.CountingProvider.calls,0)
+
+    def test_verified_verbose_baseline_recovers_scope_in_same_preview_and_guard(self):
+        # Shallow monitor snapshots have no parent diff. The test loads its
+        # module indirectly, so the initial import search has no writable match.
+        (self.repo/'calculator.py').write_text(
+            "def _sum(a, b):\n    return a - b\n"
+            "def add(a, b):\n    value = _sum(a, b)\n"
+            "    if a > 0 and b > 0 and value < 0:\n        raise ValueError('broken')\n    return value\n")
+        (self.repo/'tests/test_calculator.py').write_text(
+            "import importlib, sys, unittest\n"
+            "class Suite(unittest.TestCase):\n"
+            "    def test_sum(self):\n"
+            "        print('x' * 40000, file=sys.stderr)\n"
+            "        self.assertEqual(importlib.import_module('calcu'+'lator').add(1, 2), 3)\n")
+        repo = RepositoryGateway(self.repo)
+        repo.command('add', '.')
+        repo.command('commit', '-m', 'indirect module loading')
+        identity = self.configure(allow_local_code=True, write_roots=['calculator.py'])
+        self.worker(self.hub.monitor.poll, identity)
+        event = self.view()['events'][0]
+        prep = event['root_preparation']
+        self.assertEqual(prep['scope_compilation']['status'], 'needs_investigation')
+        self.assertNotIn('proposed_policy', prep)
+        preview = self.repair_preview(identity, event)
+        binding = preview['preview']['binding']
+        self.assertEqual(binding['baseline_scope_review']['baseline_run_id'], prep['baseline']['run_id'])
+        self.assertEqual(preview['preview']['policy']['allowed_paths'], ['calculator.py'])
+        self.assertEqual(self.repair_preview(identity, event), preview)
+        self.assertEqual(self.view()['events'][0]['root_preparation'], prep)
+        self.assertEqual(self.view()['requests_used'], 0)
+        with self.assertRaisesRegex(SafetyError, '补充调查必须单独确认'):
+            self.worker(lambda: self.hub.monitor.execution.start(
+                {**preview, 'confirmed': True}, _authorization={'unused': True}))
+        self.assertNotIn('root_execution', self.view()['events'][0])
+        self.assertEqual(self.execute(preview)['status'], 'awaiting_approval')
+        self.worker(self.hub.monitor.execution.guard, identity, event['id'])
+        self.assertEqual(self.view()['events'][0]['root_execution']['binding'], binding)
+
     def test_manual_plan_then_new_approval_runs_same_environment_red_green(self):
         identity,event=self.prepare()
         result=self.execute(self.repair_preview(identity,event))

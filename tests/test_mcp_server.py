@@ -23,10 +23,13 @@ def environment():
 
 
 class StdioClient:
-    def __init__(self, home, *, allow_plan=False):
+    def __init__(self, home, *, allow_plan=False, delegate=False):
+        self.delegate = delegate
+        self.confirmations = []
+        self.grant_task = False
         self.stderr = tempfile.TemporaryFile(mode='w+b')
         self.process = subprocess.Popen([sys.executable, '-B', '-m', 'repo_maintainer.mcp_server', '--home', str(home),
-                        *(['--allow-plan'] if allow_plan else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        *(['--allow-plan'] if allow_plan else []), *(['--delegate'] if delegate else [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=self.stderr, env=environment(), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.messages = queue.Queue()
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -52,12 +55,22 @@ class StdioClient:
         self.process.stdin.write((json.dumps(value, ensure_ascii=False)+'\n').encode('utf-8'))
         self.process.stdin.flush()
         response = json.loads(self.messages.get(timeout=15).decode('utf-8'))
+        if response.get('method') == 'elicitation/create' and self.delegate:
+            self.confirmations.append(response['params']['message'])
+            approval = {'confirm': True}
+            if self.grant_task and 'delegate_decision' in response['params']['requestedSchema']['properties']:
+                approval['delegate_decision'] = True
+            response_frame = {'jsonrpc': '2.0', 'id': response['id'],
+                              'result': {'action': 'accept', 'content': approval}}
+            self.process.stdin.write((json.dumps(response_frame)+'\n').encode())
+            self.process.stdin.flush()
+            response = json.loads(self.messages.get(timeout=15))
         if response.get('id') != self.sequence:
             raise AssertionError('Unexpected protocol response identity')
         return response
 
     def initialize(self):
-        response = self.request('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
+        response = self.request('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {'elicitation': {'form': {}}} if self.delegate else {},
                                                'clientInfo': {'name': 'stdio-fixture', 'version': '1'}})
         self.notify('notifications/initialized')
         return response
@@ -122,6 +135,55 @@ class McpProtocolTests(unittest.TestCase):
             response = server.handle({'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call', 'params': {
                 'name': 'repocare_read_workspace', 'arguments': arguments}})
             self.assertEqual(response['error']['code'], -32602)
+
+    def test_delegation_requires_a_matching_client_confirmation(self):
+        client = Mock()
+        client.confirmation.return_value = 'Review this exact change'
+        server = self.initialized(delegate=True, client=client)
+        call = {'jsonrpc': '2.0', 'id': 17, 'method': 'tools/call', 'params': {
+            'name': 'repocare_clone_repository', 'arguments': {'url': 'https://github.com/owner/project', 'request_id': 'a'*32}}}
+        self.assertTrue(server.handle(call)['result']['isError'])
+        server.form_support = True
+        for answer in ({'action': 'decline'}, {'action': 'cancel'}, {'action': 'accept', 'content': {'confirm': 'true'}}):
+            prompt = server.handle(call)
+            self.assertEqual(prompt['method'], 'elicitation/create')
+            self.assertIsNone(server.handle({'jsonrpc': '2.0', 'id': 'incorrect', 'result': answer}))
+            result = server.handle({'jsonrpc': '2.0', 'id': prompt['id'], 'result': answer})
+            self.assertTrue(result['result']['isError'])
+            self.assertEqual(result['id'], 17)
+        prompt = server.handle(call)
+        client.confirmation.return_value = 'Changed while reviewing'
+        response = {'jsonrpc': '2.0', 'id': prompt['id'], 'result': {'action':'accept','content':{'confirm':True}}}
+        self.assertTrue(server.handle(response)['result']['isError'])
+        self.assertIsNone(server.handle(response))
+        prompt = server.handle(call)
+        server.handle({'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':17}})
+        self.assertIsNone(server.handle(dict(response, id=prompt['id'])))
+        client.repository_action.assert_not_called()
+
+    def test_delegation_cannot_approve_other_workspaces_plans_or_versions(self):
+        client = Mock()
+        client.prior_decision.return_value = None
+        client.confirmation.return_value = 'A separate decision is required'
+        server = self.initialized(delegate=True, client=client)
+        server.form_support = True
+        server.delegated_tasks[('a'*32,'b'*32)] = ('c'*32,'d'*64)
+        for workspace, plan, sha in (('e'*32,'c'*32,'d'*64), ('a'*32,'f'*32,'d'*64), ('a'*32,'c'*32,'f'*64)):
+            server.handle({'jsonrpc':'2.0','method':'notifications/cancelled','params':{'requestId':1}})
+            answer = server.handle({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{
+                'name':'repocare_decide_plan','arguments':{'workspace_id':workspace,'plan_id':plan,'review_sha256':sha,
+                                                            'decision':'approve','request_id':'1'*32}}})
+            self.assertEqual(answer['method'], 'elicitation/create')
+        client._workspace_action.assert_not_called()
+
+    def test_withdraw_task_consent_does_not_touch_the_original_task(self):
+        server = self.initialized(delegate=True)
+        pair = ('a'*32, 'b'*32)
+        server.delegated_tasks[pair] = ('c'*32, 'd'*64)
+        params = {'name':'repocare_revoke_delegation', 'arguments':dict(zip(('workspace_id','request_id'), pair))}
+        self.assertTrue(server._call(params)['structuredContent']['revoked'])
+        self.assertFalse(server.delegated_tasks)
+        self.assertFalse(server._call(params)['structuredContent']['revoked'])
 
     def test_protocol_negotiates_supported_version(self):
         response = mcp_server.Server().handle({'jsonrpc': '2.0', 'id': 'init', 'method': 'initialize', 'params': {
@@ -262,6 +324,15 @@ class McpProtocolTests(unittest.TestCase):
 
 class McpOriginalGatewayIntegrationTests(unittest.TestCase):
     def test_stdio_plan_uses_actual_pi_original_controller_ledger_and_native(self):
+        self.run_maintenance(delegate=False)
+
+    def test_delegated_client_connects_reviews_approves_and_verifies(self):
+        self.run_maintenance(delegate=True)
+
+    def test_delegated_task_can_be_decided_once_by_the_agent(self):
+        self.run_maintenance(delegate=True, grant_task=True)
+
+    def run_maintenance(self, *, delegate, grant_task=False):
         import test_pi_evidence as fixtures
         from repo_maintainer.demo import DEMO_TEST
         from repo_maintainer.repository_workbench import inspect_repository
@@ -271,7 +342,9 @@ class McpOriginalGatewayIntegrationTests(unittest.TestCase):
         fixture.mode = 'coalesce'
         home = fixture.root/'mcp-private-home'
         provider = fixture.root/'explicit-synthetic-provider.env'
-        provider.write_text('explicit synthetic fixture; never a real credential', encoding='utf-8')
+        provider.write_text('PI_MAINTENANCE_API_KEY="synthetic-only"\n'
+                            'PI_MAINTENANCE_BASE_URL="https://fixture.invalid/v1"\n'
+                            'PI_MAINTENANCE_MODEL="fixture"\n', encoding='utf-8')
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(gateway.main(['setup', '--home', str(home), '--provider-config', str(provider),
                              '--ui', 'legacy', '--request-budget', '6']), 0)
@@ -305,7 +378,30 @@ class McpOriginalGatewayIntegrationTests(unittest.TestCase):
                 time.sleep(.05)
             self.fail('Synthetic Gateway startup not verified')
 
+        def poll_repository(request_id):
+            deadline = time.monotonic()+30
+            while time.monotonic() < deadline:
+                result = client.tool('repocare_get_repository_operation', {'request_id': request_id})
+                if result['status'] != 'running':
+                    self.assertEqual(result['status'], 'finished', result)
+                    return result['result']
+                time.sleep(.1)
+            self.fail('Original repository operation timed out')
+
         def connect(receipt):
+            if delegate:
+                profiles = client.tool('repocare_list_models')['profiles']
+                self.assertTrue(any(r['id'] == 'legacy' and r['selectable'] for r in profiles), profiles)
+                request_id = uuid.uuid4().hex
+                client.tool('repocare_inspect_repository', {'path': str(fixture.repo.root), 'request_id': request_id})
+                inspected = poll_repository(request_id)
+                self.assertIn('calculator.py', inspected['files'])
+                request_id = uuid.uuid4().hex
+                client.tool('repocare_connect_repository', {'path': inspected['path'], 'request_id': request_id,
+                            'repository_revision': inspected['repository_revision'], 'profile_id': 'legacy',
+                            'allowed_paths': ['calculator.py'], 'readonly_paths': ['tests/test_calculator.py'],
+                            'allowed_tests': [list(DEMO_TEST)], 'timeout_seconds': 30})
+                return {'id': poll_repository(request_id)['workspace_id']}
             import http.client
             preview = inspect_repository(fixture.repo.root)
             payload = {'request_id': uuid.uuid4().hex, 'path': str(fixture.repo.root), 'revision': preview['revision'],
@@ -335,11 +431,12 @@ class McpOriginalGatewayIntegrationTests(unittest.TestCase):
         try:
             receipt = start_gateway()
             original_configuration = (home/'workbench'/'workbench.json').read_bytes()
-            workspace = connect(receipt)
-            client = StdioClient(home, allow_plan=True)
+            client = StdioClient(home, allow_plan=not delegate, delegate=delegate)
+            client.grant_task = grant_task
             client.initialize()
+            workspace = connect(receipt)
             listed = client.tool('repocare_list_workspaces')
-            self.assertNotIn(workspace['token'], json.dumps(listed))
+            self.assertNotIn('token', json.dumps(listed))
             self.assertNotIn(receipt['token'], json.dumps(listed))
             identity = workspace['id']
             before = client.tool('repocare_read_workspace', {'workspace_id': identity})['state']
@@ -365,6 +462,31 @@ class McpOriginalGatewayIntegrationTests(unittest.TestCase):
             self.assertEqual((fixture.repo.root/'calculator.py').read_bytes(), original_source)
             self.assertEqual(client.tool('repocare_create_task', arguments)['operation']['id'], request_id)
             self.assertEqual(fixture.requests, 1)
+            if delegate:
+                plan_id = after['plans'][0]['id']
+                review = client.tool('repocare_review_plan', {'workspace_id': identity, 'plan_id': plan_id})
+                self.assertIn('a + b', review['diff'])
+                decision = {'workspace_id': identity, 'plan_id': plan_id, 'review_sha256': review['review_sha256'],
+                            'request_id': uuid.uuid4().hex, 'decision': 'approve'}
+                client.tool('repocare_decide_plan', decision)
+                until = time.monotonic()+90
+                while time.monotonic() < until:
+                    job = client.tool('repocare_get_operation', {'workspace_id': identity, 'request_id': decision['request_id']})
+                    if job['status'] != 'running':
+                        break
+                    time.sleep(.1)
+                self.assertEqual(job['status'], 'finished', job)
+                run = job['operation']['result']
+                self.assertEqual(run['workflow_status'], 'candidate_ready', run)
+                records = list((home/'workbench').rglob('run.json'))
+                record = next(r for path in records if (r := json.loads(path.read_bytes())).get('run_id') == run['run_id'])
+                expected_actor = 'mcp-delegated-agent:'+request_id if grant_task else 'mcp-delegated-operator'
+                self.assertEqual(record['authorization']['actor'], expected_actor)
+                self.assertEqual(record['authorization']['plan_sha256'], review['review_sha256'])
+                self.assertEqual(any(review['review_sha256'] in m for m in client.confirmations), not grant_task)
+                client.tool('repocare_decide_plan', decision)
+                self.assertEqual(len(client.tool('repocare_read_workspace', {'workspace_id': identity})['state']['runs']), 1)
+                self.assertEqual((fixture.repo.root/'calculator.py').read_bytes(), original_source)
             native = {path.relative_to(home): path.read_bytes() for path in (home/'workbench').rglob('*.jsonl')}
             self.assertTrue(native, 'Actual Pi Native session must be present')
             self.assertEqual(gateway.stop_gateway(home, wait_seconds=10)['status'], 'stopped')
@@ -373,6 +495,25 @@ class McpOriginalGatewayIntegrationTests(unittest.TestCase):
             reopened = connect(receipt)
             state = client.tool('repocare_read_workspace', {'workspace_id': reopened['id']})['state']
             self.assertEqual((state['request_budget'], state['requests_used'], state['requests_reserved_unknown'], state['requests_remaining']), (6, 1, 0, 5))
+            if not delegate:
+                manager = StdioClient(home, delegate=True)
+                try:
+                    manager.initialize()
+                    review = manager.tool('repocare_review_plan', {'workspace_id': reopened['id'], 'plan_id': state['plans'][0]['id']})
+                    self.assertFalse(review['claimed'])
+                    claim = {key: review[key] for key in ('workspace_id','plan_id','review_sha256','claim_revision')}
+                    claim['request_id'] = uuid.uuid4().hex
+                    manager.tool('repocare_claim_plan', claim)
+                    until = time.monotonic()+20
+                    while time.monotonic() < until:
+                        job = manager.tool('repocare_get_operation', {'workspace_id': reopened['id'], 'request_id': claim['request_id']})
+                        if job['status'] != 'running':
+                            break
+                        time.sleep(.1)
+                    self.assertEqual(job['status'], 'finished', job)
+                    self.assertTrue(manager.tool('repocare_review_plan', {'workspace_id': reopened['id'], 'plan_id': review['plan_id']})['claimed'])
+                finally:
+                    manager.close()
             restored = client.tool('repocare_get_operation', {'workspace_id': reopened['id'], 'request_id': request_id})
             self.assertEqual(restored['status'], 'finished')
             self.assertEqual(client.tool('repocare_create_task', dict(arguments, workspace_id=reopened['id']))['operation']['id'], request_id)

@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -76,6 +77,24 @@ class TargetEnvironmentTests(unittest.TestCase):
         owner.mkdir()
         workspace = self.repo.create_workspace(owner/'workspace','maintenance/'+name,plan['head_sha'])
         return TargetEnvironment(self.repo,workspace,owner,plan,grant)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows native architecture proof')
+    def test_windows_native_machine_recovers_blank_probe_and_rejects_conflicting_architecture(self):
+        from ctypes import WinDLL
+        if not hasattr(WinDLL('kernel32'), 'IsWow64Process2'):
+            self.skipTest('Windows version has no native architecture query')
+        plan = discover_environment(self.repo, self.python_project(), ['.'])
+        env = self.owned(plan, make_grant(plan, allow_local_code=True)).prepare()
+        runtime = env.binding['runtime']
+        with patch.object(env, 'checked', return_value=json.dumps({**runtime, 'machine': ''})):
+            self.assertEqual(env.identity(), env.binding)
+        other = 'AMD64' if runtime['machine'] == 'ARM64' else 'ARM64'
+        with patch.object(env, 'checked', return_value=json.dumps({**runtime, 'machine': other})):
+            with self.assertRaisesRegex(SafetyError, 'architecture differs'):
+                env.run_check(plan['checks'][0]['argv'])
+            with patch('repo_maintainer.target_environment.windows_machine', return_value=other):
+                with self.assertRaisesRegex(SafetyError, 'Environment changed before check'):
+                    env.run_check(plan['checks'][0]['argv'])
 
     def test_python_offline_wheel_real_red_green_dependency_drift_and_source_unchanged(self):
         head = self.python_project(dependency=True)
@@ -227,6 +246,27 @@ class TargetEnvironmentTests(unittest.TestCase):
         self.assertEqual(plan['status'],'environment_blocked')
         with self.assertRaises(SafetyError):
             make_grant(plan,allow_local_code=True)
+
+    def test_dynamic_metadata_for_source_checks(self):
+        self.python_project()
+        for dynamic, status in [
+            (['version', 'description'], 'proposed'),
+            (['version', 'dependencies'], 'environment_blocked'),
+            (['requires-python'], 'environment_blocked'),
+            (['unknown-field'], 'environment_blocked'),
+            ('version', 'environment_blocked'),
+        ]:
+            with self.subTest(dynamic=dynamic):
+                self.write('pyproject.toml', '[project]\nname="source-check"\ndynamic='
+                           + json.dumps(dynamic) + '\n')
+                plan = discover_environment(self.repo, self.commit(), ['.'])
+                self.assertEqual(plan['status'], status)
+                self.assertIn('pyproject.toml', [p['path'] for p in plan['decision_inputs']])
+                if status == 'proposed':
+                    self.assertEqual(plan['requirements'], [])
+                    grant = make_grant(plan, allow_local_code=True)
+                    self.assertFalse(grant['allow_install'])
+                    self.assertFalse(grant['allow_network'])
 
     def test_wrong_python_version_is_environment_blocked_before_tests(self):
         self.python_project()

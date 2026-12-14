@@ -15,6 +15,7 @@ from repo_maintainer.baseline_probe import collect_baseline, BaselineEvidence, s
 from repo_maintainer.cli import main
 from repo_maintainer.demo import create_fixture, DEMO_TEST
 from repo_maintainer.git import RepositoryGateway
+from repo_maintainer.maintenance_limits import LIMITS
 from repo_maintainer.models import Policy, SafetyError, digest
 from repo_maintainer.pi_provider import PiProvider
 from repo_maintainer.runner import run_test as actual_test
@@ -49,6 +50,28 @@ class BaselineTests(unittest.TestCase):
 
     def binding(self, policy=None):
         return BaselineEvidence(self.directory, self.git, self.issue, policy or self.policy)
+
+    def test_preflight_uses_configured_snapshot_limits_for_editable_and_readonly_files(self):
+        self.git.command('config', 'user.name', 'RepoCare fixture')
+        self.git.command('config', 'user.email', 'fixture@example.invalid')
+        count = LIMITS['source_context_max_files']
+        size = LIMITS['source_file_max_bytes']
+        reads = tuple(f'part{n}.py' for n in range(1, count))
+        for name in reads:
+            (self.repo / name).write_bytes(b'# fixture\n')
+        largest = self.repo / reads[-1]
+        largest.write_bytes(b'x' * size)
+        self.git.command('add', '.')
+        self.git.command('commit', '-m', 'fixture with exact source limits')
+        policy = replace(self.policy, readonly_paths=reads)
+        scope_for(self.git, self.issue, policy)
+        with self.assertRaisesRegex(SafetyError, 'file limit'):
+            scope_for(self.git, self.issue, replace(policy, readonly_paths=(*reads, 'extra.py')))
+        largest.write_bytes(b'x' * (size + 1))
+        self.git.command('add', reads[-1])
+        self.git.command('commit', '-m', 'fixture one byte over budget')
+        with self.assertRaisesRegex(SafetyError, 'byte limit'):
+            scope_for(self.git, self.issue, policy)
 
     def test_pending_never_creates_workspace_or_starts_commands(self):
         with patch('repo_maintainer.baseline_probe.run_test') as run:

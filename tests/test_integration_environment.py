@@ -20,6 +20,10 @@ from repo_maintainer.issue_intake import fingerprint
 from repo_maintainer.workflow import cleanup_run
 
 
+def historical_python_pins(granted, launcher, original=None):
+    return {'runtime_executable_sha256': digest(Path(granted).read_bytes())}
+
+
 class IntegrationEnvironmentTests(unittest.TestCase):
     def setUp(self):
         self.case=fixtures.WorkflowEnvironmentTests()
@@ -41,6 +45,19 @@ class IntegrationEnvironmentTests(unittest.TestCase):
     def target(self):
         return self.repo.command('show-ref','--verify','--hash','refs/heads/integration/'+self.record['run_id'],
                                  check=False).decode().strip()
+
+    def candidate_with_private_python(self):
+        root = self.case.case.root / 'granted-python'
+        subprocess.run([sys.executable, '-m', 'venv', '--copies', '--without-pip', str(root)], check=True)
+        granted = root / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+        def grant_for_fixture(plan, **kwargs):
+            with patch.object(sys, 'executable', str(granted)):
+                return make_grant(plan, **kwargs)
+        with patch.object(fixtures, 'make_grant', grant_for_fixture):
+            record = self.candidate(dependency=False)
+        launcher = Path(record['environment']['binding']['runtime']['executable'])
+        self.assertNotEqual(granted, launcher)
+        return granted, launcher
 
     def test_python_reuses_verified_venv_and_sealed_tests_before_separate_publication_approval(self):
         record=self.candidate()
@@ -75,6 +92,53 @@ class IntegrationEnvironmentTests(unittest.TestCase):
         self.assertEqual(self.before,self.repo.snapshot(exclude_branches=(record['branch'],'integration/'+record['run_id'])))
         self.assertFalse((self.owner/'integration-verification').exists())
         cleanup_run(self.owner)
+
+    def test_each_python_executable_must_still_match_before_publication(self):
+        granted, launcher = self.candidate_with_private_python()
+        review = prepare_integration(self.owner)
+        for path, message in [(granted, 'granted Python executable changed'), (launcher, 'venv executable changed')]:
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(original + b'fixture change')
+                with self.assertRaisesRegex(SafetyError, message):
+                    integrate(self.owner, review['review_sha256'])
+                self.assertEqual(self.target(), '')
+                self.assertEqual(self.origin.read_bytes(), self.origin_bytes)
+                path.write_bytes(original)
+        self.assertEqual(integrate(self.owner, review['review_sha256'])['status'], 'published')
+        cleanup_run(self.owner)
+
+    def test_legacy_shared_python_pin_replays_only_when_both_executables_match(self):
+        # Produce a complete historical-format candidate through the normal repair and journal flow.
+        with patch('repo_maintainer.target_environment.python_executable_binding', historical_python_pins):
+            granted, launcher = self.candidate_with_private_python()
+        binding = self.record['environment']['binding']
+        self.assertNotIn('venv_executable_sha256', binding)
+        self.assertEqual(granted.read_bytes(), launcher.read_bytes())
+        review = prepare_integration(self.owner)
+        self.assertEqual(review['review']['environment_verification']['binding'], binding)
+        self.assertEqual(review['review']['tests'][0]['environment_sha256'], fingerprint(binding))
+        launcher.write_bytes(launcher.read_bytes() + b'fixture change')
+        with self.assertRaisesRegex(SafetyError, 'repeat candidate verification in a new run'):
+            integrate(self.owner, review['review_sha256'])
+        self.assertEqual(self.origin.read_bytes(), self.origin_bytes)
+        self.assertEqual(self.target(), '')
+        cleanup_run(self.owner)
+
+    def test_legacy_candidate_without_launcher_evidence_requests_reverification_before_execution(self):
+        with patch('repo_maintainer.target_environment.python_executable_binding', historical_python_pins):
+            record = self.candidate(dependency=False)
+        binding = record['environment']['binding']
+        launcher = Path(binding['runtime']['executable'])
+        if digest(launcher.read_bytes()) == binding['runtime_executable_sha256']:
+            launcher.write_bytes(launcher.read_bytes() + b'fixture change')
+        with patch('repo_maintainer.integration_environment.SealedEnvironment.checked',
+                   side_effect=AssertionError('Unverified launcher executed')):
+            with self.assertRaisesRegex(SafetyError, 'repeat candidate verification in a new run'):
+                prepare_integration(self.owner)
+        self.assertEqual(self.origin.read_bytes(), self.origin_bytes)
+        self.assertEqual(self.target(), '')
+        self.assertFalse((self.owner/'integration-verification').exists())
 
     def test_src_layout_imports_come_from_sealed_code_with_original_venv_dependencies(self):
         author=self.case.case

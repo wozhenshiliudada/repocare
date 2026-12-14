@@ -53,7 +53,7 @@ class Factory:
 
 
 class CiHttpTests(unittest.TestCase):
-    def adapter(self, responses, hosts=(HOST,), limits=None, clock=None):
+    def adapter(self, responses, hosts=(HOST,), limits=None, clock=None, **options):
         self.credential_calls = 0
         def credential(*, timeout):
             self.credential_calls += 1
@@ -62,7 +62,7 @@ class CiHttpTests(unittest.TestCase):
             return 'opaque_fixture_credential'
         self.factory = Factory(responses)
         adapter = CiHttpTransport(SimpleNamespace(credential=credential),
-                                  policy=CiDownloadPolicy(hosts), https_factory=self.factory)
+                                  policy=CiDownloadPolicy(hosts), https_factory=self.factory, **options)
         budget = CiReadBudget(limits or CiLimits(), **({'clock': clock} if clock else {}))
         budget.begin_request()
         return adapter, budget
@@ -90,6 +90,57 @@ class CiHttpTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'redirect_rejected')
         self.assertEqual(self.credential_calls, 0)
         self.assertEqual(self.factory.calls, [])
+
+    def test_exact_metadata_recheck_can_retry_one_timeout_across_all_pages(self):
+        path = '/repos/example/repo'
+        adapter, budget = self.adapter(
+            [TimeoutError(), Response(body=b'{"id": 42}'), TimeoutError(), Response()],
+            retry_metadata_timeout=True)
+        deadline = budget.deadline
+        self.assertEqual(adapter.get_json(path, budget).data, {'id': 42})
+        self.assertEqual(self.credential_calls, 1)
+        self.assertEqual(self.factory.calls[0], self.factory.calls[1])
+        budget.begin_request()
+        with self.assertRaises(CiReadError) as caught:
+            adapter.get_json(path + '/actions/runs/101/attempts/1', budget)
+        self.assertEqual(caught.exception.code, 'timeout')
+        self.assertEqual((len(self.factory.calls), budget.requests, self.factory.closed), (3, 3, 3))
+        self.assertEqual(budget.deadline, deadline)
+
+    def test_recheck_never_retries_denied_metadata_logs_or_exhausted_budget(self):
+        cases = [
+            (False, Response(401), CiLimits(), 'authentication_required'),
+            (True, TimeoutError(), CiLimits(), 'timeout'),
+            (False, TimeoutError(), replace(CiLimits(), http_requests=1), 'request_limit'),
+        ]
+        for logs, first, limits, expected in cases:
+            with self.subTest(logs=logs, expected=expected):
+                adapter, budget = self.adapter([first], limits=limits, retry_metadata_timeout=True)
+                with self.assertRaises(CiReadError) as caught:
+                    if logs:
+                        adapter.get_log(PATH, budget)
+                    else:
+                        adapter.get_json('/repos/example/repo', budget)
+                self.assertEqual(caught.exception.code, expected)
+                self.assertEqual(len(self.factory.calls), 1)
+
+    def test_exact_metadata_recheck_cannot_restart_the_observation_deadline(self):
+        now = [0.0]
+        adapter, budget = self.adapter([TimeoutError()], clock=lambda: now[0], retry_metadata_timeout=True)
+        original_factory = adapter.https_factory
+        def factory(host, timeout):
+            connection = original_factory(host, timeout)
+            original_getresponse = connection.getresponse
+            def delayed_response():
+                now[0] = budget.deadline
+                return original_getresponse()
+            connection.getresponse = delayed_response
+            return connection
+        adapter.https_factory = factory
+        with self.assertRaises(CiReadError) as caught:
+            adapter.get_json('/repos/example/repo', budget)
+        self.assertEqual(caught.exception.code, 'timeout')
+        self.assertEqual((len(self.factory.calls), budget.requests), (1, 1))
 
     def test_unapproved_redirects_never_receive_any_request(self):
         for url in ['http://' + HOST + '/log?sig=x', SIGNED + '#fragment',

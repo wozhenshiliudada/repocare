@@ -9,7 +9,7 @@ from .issue_intake import fingerprint
 from .models import SafetyError,digest
 from .recovery import process_identity,unlinked
 from .store import now,redact
-from .target_environment import TargetEnvironment,validate_grant,compare_environment_checks,requires_npm
+from .target_environment import TargetEnvironment,validate_grant,compare_environment_checks,requires_npm,python_executable_binding
 from .workspace_inventory import inventory
 
 
@@ -78,12 +78,8 @@ def static_state(directory,record,source,candidate,policy,origin):
         site=unlinked(Path(runtime['site']))
         require(site.is_relative_to(venv)
                 and unlinked(Path(runtime['executable']))==python,'Original venv path differs')
-        # Legacy receipts have only the shared hash and retain that check.
-        venv_sha256=runtime.get('venv_executable_sha256',binding['runtime_executable_sha256'])
-        require(digest(python.read_bytes())==venv_sha256,
-                'Original venv executable changed')
+        python_executable_binding(grant["python"], python, binding)
         dependencies=inventory(site)
-        executable=unlinked(Path(grant['python']))
         node_root=False
     else:
         python=None
@@ -96,8 +92,9 @@ def static_state(directory,record,source,candidate,policy,origin):
                     'Original npm runtime binding missing')
             require(digest(unlinked(Path(grant['npm_cli'])).read_bytes())==runtime['npm_cli_sha256'],
                     'Original npm runtime changed')
-    require(digest(executable.read_bytes())==binding['runtime_executable_sha256']
-            and fingerprint(dependencies)==binding['dependencies_sha256'],'Original runtime/dependencies changed')
+        require(digest(executable.read_bytes())==binding['runtime_executable_sha256'],
+                'Original runtime/dependencies changed')
+    require(fingerprint(dependencies)==binding['dependencies_sha256'],'Original runtime/dependencies changed')
     return {'python':str(python) if python else None,'dependencies':dependencies,
             'has_node_modules':node_root,'inventory':files}
 

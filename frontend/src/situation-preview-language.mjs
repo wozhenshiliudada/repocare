@@ -4,6 +4,8 @@
 import {ui} from './ui-language.mjs';
 
 const situationMessages=Object.freeze({
+ "本地所选基线检查通过；远端 CI 仍有需要关注的结果，不能据此认定修复已交付。": "Local selected checks passed; remote CI still needs attention. This does not confirm repair delivery.",
+ "核对本事件的准确 CI 工作流、失败步骤与原调查记录；本地通过不替代远端核验。": "Review this event's exact CI workflow, failed steps and original investigation. Local passing checks do not replace remote verification.",
  "正在原任务中调查并规划": "Investigating and planning in the original task",
  "原控制器正在生成修复方案，尚无候选通过或交付结论。": "The original controller is generating a repair plan. No candidate or delivery has been confirmed.",
  "等待对应原操作回执，或进入本事件的原任务查看活动与停止入口。": "Wait for the original operation receipt, or open this event's original task to view activity and stop controls.",

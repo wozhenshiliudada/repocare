@@ -5,10 +5,14 @@ No password form, embedded OAuth client secret, credential erase, or Git push.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import socket
+import ssl
 import subprocess
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, quote
@@ -20,6 +24,57 @@ from .models import SafetyError
 
 SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
 DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
+API_TIMEOUT = 20
+GET_TIMEOUT_RETRY_RESERVE = 10
+API_BODY_LIMIT = 512 * 1024
+
+
+def _remaining(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError()
+    return remaining
+
+
+def _response_bytes(response, deadline):
+    if deadline is None or not isinstance(response, http.client.HTTPResponse):
+        return response.read(API_BODY_LIMIT + 1)
+    content = bytearray()
+    while len(content) <= API_BODY_LIMIT:
+        remaining = _remaining(deadline)
+        sock = getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
+        if sock is not None:
+            sock.settimeout(remaining)
+        chunk = response.read1(min(65536, API_BODY_LIMIT + 1 - len(content)))
+        if not chunk:
+            if response.length:
+                raise http.client.IncompleteRead(b'')
+            break
+        content.extend(chunk)
+    return content
+
+
+def _http_error(error):
+    headers = error.headers or {}
+    if error.code == 429 or error.code == 403 and (
+            headers.get('X-RateLimit-Remaining') == '0' or headers.get('Retry-After')):
+        return 'GitHub API 已限流，请稍后再试'
+    if error.code == 401:
+        return 'GitHub 授权失效，请重新授权'
+    if error.code == 403:
+        return 'GitHub 权限不足，请检查仓库或组织访问权限'
+    return f'GitHub 请求失败（HTTP {error.code}），请检查服务或仓库状态'
+
+
+def _read_operation(path):
+    # Only fixed labels can leave the backend; URLs may include private names.
+    parts = path.partition('?')[0].split('/')
+    if parts[1:2] == ['repos']:
+        if parts[4:5] == ['branches']:
+            return '分支 HEAD'
+        if parts[4:] == ['actions', 'runs']:
+            return '工作流运行列表'
+    return 'API GET'
 
 
 class SnapshotError(SafetyError):
@@ -141,26 +196,61 @@ class GitHubConnection:
 
     def _request(self, path, *, payload=None, method=None, _token=None):
         """Internal transport; public operations must first validate fixed endpoint/schema."""
-        token = self.credential() if _token is None else _token
+        read_only = payload is None and method in (None, 'GET')
+        deadline = time.monotonic() + API_TIMEOUT if read_only else None
+        operation = _read_operation(path) if read_only else 'API 写入'
+        token = _token
+        if token is None:
+            try:
+                token = self.credential(timeout=_remaining(deadline)) if read_only else self.credential()
+            except TimeoutError:
+                raise SafetyError(f'GitHub 凭据读取超时（{operation}）') from None
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
-        request = Request("https://api.github.com" + path, data=data, headers={
+        headers = {
             "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
             "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "Pi-maintenance-workbench"}, method=method)
-        try:
-            with build_opener(NoRedirect()).open(request, timeout=20) as response:
-                content = response.read(512 * 1024 + 1)
-            if len(content) > 512 * 1024:
-                raise SafetyError("GitHub 响应超过大小上限")
-            return json.loads(content)
-        except HTTPError as error:
-            if error.code in {401, 403}:
-                raise SafetyError("GitHub 授权失效或权限不足；请重新授权或检查组织访问权限") from None
-            raise SafetyError("GitHub 请求失败，请检查网络或仓库权限") from None
-        except (URLError, TimeoutError, ValueError):
-            raise SafetyError("GitHub 请求失败，请检查网络") from None
-        finally:
-            token = None
+            "User-Agent": "Pi-maintenance-workbench"}
+        opener = build_opener(NoRedirect())
+        # Keep the normal 20-second credential + HTTP window. Only a transport
+        # timeout during the first GET can unlock a fixed, one-time retry reserve.
+        # Like the CI reader, OS-level DNS can overrun a cooperative socket deadline.
+        for attempt in range(2 if read_only else 1):
+            phase = '开始请求前'
+            try:
+                timeout = _remaining(deadline) if read_only else API_TIMEOUT
+                # Proxy handlers may mutate Request in place. Rebuild the same fixed
+                # URL and headers so a retry cannot inherit rewritten routing.
+                request = Request("https://api.github.com" + path, data=data, headers=headers, method=method)
+                phase = '连接或等待响应头'
+                with opener.open(request, timeout=timeout) as response:
+                    phase = '读取响应体'
+                    content = _response_bytes(response, deadline)
+                phase = '校验响应'
+                if len(content) > API_BODY_LIMIT:
+                    raise SafetyError('GitHub 响应超过大小上限')
+                result = json.loads(content)
+                if read_only:
+                    _remaining(deadline)
+                return result
+            except HTTPError as error:
+                error.close()
+                raise SafetyError(_http_error(error)) from None
+            except (OSError, http.client.HTTPException) as error:
+                reason = error.reason if isinstance(error, URLError) else error
+                transient = (isinstance(reason, (TimeoutError, ConnectionError, ssl.SSLEOFError,
+                                                 http.client.IncompleteRead))
+                             or isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN)
+                if read_only and attempt == 0 and transient and phase in ('连接或等待响应头', '读取响应体'):
+                    current = time.monotonic()
+                    if isinstance(reason, TimeoutError):
+                        deadline = min(current + API_TIMEOUT, deadline + GET_TIMEOUT_RETRY_RESERVE)
+                    if current < deadline:
+                        continue
+                if isinstance(reason, TimeoutError) or (read_only and time.monotonic() >= deadline):
+                    raise SafetyError(f'GitHub 请求超时（{operation}，第 {attempt+1} 次，{phase}）') from None
+                raise SafetyError('GitHub 连接失败，请检查网络') from None
+            except (ValueError, RecursionError):
+                raise SafetyError('GitHub 响应不是有效的 JSON') from None
 
     def branch_head(self, url, branch):
         slug, _ = github_url(url)

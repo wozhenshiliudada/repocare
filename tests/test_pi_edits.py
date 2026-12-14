@@ -2,6 +2,7 @@ import copy
 import unittest
 
 from repo_maintainer.models import SafetyError
+from repo_maintainer.maintenance_limits import LIMITS
 from repo_maintainer.pi_edits import verify_materialized_plan
 
 
@@ -16,6 +17,20 @@ class ReceiptTests(unittest.TestCase):
 
     def test_reconstructs_exact_content_including_non_ascii_and_mixed_line_endings(self):
         verify_materialized_plan(self.result,self.files)
+
+    def test_reconstructed_utf8_file_uses_the_configured_byte_limit(self):
+        limit = LIMITS['source_file_max_bytes']
+        prefix = 'x' * (limit - len('旧'.encode('utf-8')))
+        self.files[0]['content'] = prefix + 'a'
+        replacement = self.result['patches'][0]['replacements'][0]
+        edit = self.result['plan']['edits'][0]
+        replacement.update(oldText='a', newText='旧')
+        edit['content'] = prefix + '旧'
+        verify_materialized_plan(self.result, self.files)
+        replacement['newText'] += '!'
+        edit['content'] += '!'
+        with self.assertRaises(SafetyError):
+            verify_materialized_plan(self.result, self.files)
 
     def test_fragment_or_tampered_untouched_bytes_cannot_pass_receipt(self):
         for content in ["return a + b\n",self.result["plan"]["edits"][0]["content"].replace("—","-")]:

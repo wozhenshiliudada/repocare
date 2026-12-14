@@ -14,9 +14,10 @@ export const names=uiLabels({investigated:'调查完成',neutral:'无需操作',
   healthy:'所选检查通过',ci_attention:'CI 需要关注',checking:'正在检查',diagnosing:'正在调查',open:'跟进中',deferred:'暂缓',closed_by_user:'已关闭跟进'});
 export const statusLabel=value=>names[value]||value||ui("尚无记录");
 export function statusTone(value='') {
-  if(/unknown|interrupted|stale|blocked|review-required|attention/.test(value))return 'warning';
+  if(/unknown|interrupted|stale|blocked|review-required|attention/.test(value)||
+    ['reproduced','evidence_review','scope_review','execution_consent_required','validation_needed'].includes(value))return 'warning';
   if(/failed|rejected|rolled_back|invalid/.test(value))return 'danger';
-  if(['delivered','closed-verified','healthy','verified','accepted','candidate_ready'].includes(value))return 'success';
+  if(['delivered','closed-verified','healthy','baseline_passes','verified','accepted','candidate_ready'].includes(value))return 'success';
   if(['running','claimed','checking','diagnosing'].includes(value))return 'info';
   return 'neutral';
 }

@@ -8,6 +8,7 @@ from repo_maintainer.assistant_limits import MAX_ASSISTANT_REQUESTS_PER_TURN
 
 import test_assistant as fixture_module
 from test_assistant_forms import snapshot
+from repo_maintainer.assistant_limits import MAX_ASSISTANT_REQUESTS_PER_TURN
 
 
 class AssistantCredentialTests(unittest.TestCase):
@@ -42,7 +43,7 @@ class AssistantCredentialTests(unittest.TestCase):
         budget = public['budgets'][f.profile]
         self.assertEqual(0, budget['requests_used'])
         self.assertEqual(MAX_ASSISTANT_REQUESTS_PER_TURN, budget['requests_reserved_unknown'])
-        self.assertEqual(f.hub.request_budget - MAX_ASSISTANT_REQUESTS_PER_TURN, budget['requests_remaining'])
+        self.assertEqual(budget['request_budget'] - MAX_ASSISTANT_REQUESTS_PER_TURN, budget['requests_remaining'])
         self.assertNotIn('requests_counted',failed)
         f.assert_no_business_calls()
 

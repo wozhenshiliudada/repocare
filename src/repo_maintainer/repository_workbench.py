@@ -685,6 +685,10 @@ def validate_request(action, value):
     fields['monitor_continuation_inspect'] = {'monitor_id','event_id','run_id','mode'}
     fields['monitor_continuation_recover'] = {'preview','revision','confirmed'}
     fields['monitor_continuation_start'] = {'preview','revision','confirmed'}
+    fields['monitor_candidate_retry_preview'] = {'monitor_id','event_id','run_id'}
+    fields['monitor_candidate_retry_confirm'] = {'preview','revision','confirmed'}
+    fields['monitor_read_renewal_preview'] = {'monitor_id','event_id','expires_at'}
+    fields['monitor_read_renewal_confirm'] = {'preview','revision','confirmed'}
     fields['monitor_model_preview'] = {'monitor_id','expires_at','max_attempts'}
     fields['monitor_model_configure'] = {'preview','revision','confirmed'}
     fields['monitor_model_pause'] = fields['monitor_model_revoke'] = {'monitor_id','grant_id'}

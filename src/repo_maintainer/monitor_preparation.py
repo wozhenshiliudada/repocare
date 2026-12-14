@@ -39,11 +39,22 @@ def prepare_monitor(repository, spec, config, event, owner, guard, save, reader=
         result['ci_diagnosis'] = diagnosis
         report = diagnosis['report']
         if not diagnosis['ci_evidence']['failed_steps']:
-            result.update(status='evidence_review', message='尚未取得失败步骤，先核查 CI 环境或补充证据')
-            save(result)
-            return result
-        from .ci_repair import failure_binding
-        result['ci_failure_binding']=failure_binding(diagnosis,effective,event)
+            from .ci_repair import local_no_steps_binding
+            review=local_no_steps_binding(diagnosis,effective,event)
+            if review is None:
+                result.update(status='evidence_review', message='尚未取得失败步骤，先核查 CI 环境或补充证据')
+                save(result)
+                return result
+            # CI remains unresolved. Start an independent ordinary local report;
+            # cloud names/logs must not select its commands or editable files.
+            result.pop('ci_diagnosis')
+            result.update(cloud_ci_review=diagnosis,cloud_ci_binding=review,
+                cloud_ci_status='evidence_review',remote_ci_verified=False,
+                repair_trigger='independent_local_baseline')
+            report=build_report(repository,head_sha=head,read_roots=settings['read_roots'],search=True)
+        else:
+            from .ci_repair import failure_binding
+            result['ci_failure_binding']=failure_binding(diagnosis,effective,event)
     else:
         report = build_report(repository, head_sha=head, read_roots=settings['read_roots'], search=True)
     # Case-oriented investigation selects repair files, never a smaller test
@@ -117,6 +128,8 @@ def prepare_monitor(repository, spec, config, event, owner, guard, save, reader=
                 result.update(status='environment_blocked', message='环境或基线检查未完成，保留证据；不统计为修复失败')
     guard()
     require(repository.head == head, '准备期间目录调查快照已变化')
+    if result.get('cloud_ci_review'):
+        result['message'] += '；云端CI仍为待核查，未验证通过。本地检查与云端结果分别保留。'
     result['result_sha256'] = fingerprint(result)
     save(result)
     return result

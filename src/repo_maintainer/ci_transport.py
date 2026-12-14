@@ -74,6 +74,7 @@ class CiReadBudget:
         self.limits, self.clock = limits, clock
         self.deadline = clock() + limits.deadline_seconds
         self.requests = 0
+        self.metadata_timeout_retried = False
 
     def remaining(self) -> float:
         value = self.deadline - self.clock()

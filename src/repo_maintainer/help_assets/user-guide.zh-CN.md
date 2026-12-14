@@ -171,9 +171,15 @@ Issue描述目标/现象，`bug`/`enhancement`表示类型，`ready-for-agent`�
 
 ## 13. 让别的Agent调用RepoCare：MCP
 
-本候选提供`repocare mcp`的标准stdio接口，依本机Gateway配置连接原控制层。默认只读：读取服务、已连接仓库、任务操作和本教程。显式启用规划权限后，可向原已授权workspace提出新任务，沿原Pi、原范围及原账运行，仍需人到WebUI审阅方案。
+在本机启动 `repocare gateway run`。希望在 Codex 对话内维护仓库时，使用 `codex mcp add repocare -- repocare mcp --delegate` 注册，打开新会话。其他支持 MCP 表单确认的可信客户端也可以用 `repocare mcp --delegate` 作为 stdio 启动命令。模型和凭据使用 RepoCare 中已保存的配置。
 
-MCP没有审批/发布/合并/任意HTTP或Shell工具。调用方文字不是人类批准。配置示例和准确工具名见本版本MCP说明；不要把Gateway根token粘贴给模型。协议连接成功不等于修复或交付完成。
+试着说「请检查这个 Git 仓库，告诉我建议维护哪些文件、跑哪些测试」。Agent 可以检查本机路径，或者先克隆你给的 GitHub 仓库。在聊天中核对文件、测试命令和模型后确认连接。再说「请调查这个问题，给我看准备改的地方」；确认后从该工作区的现有请求额度生成方案。
+
+想让 Agent 自己判断时，在创建任务的确认框里额外勾选「委托本 Agent 审阅并批准或拒绝」。这份授权只覆盖本次连接中该任务产生的首份方案；Agent 必须先读取方案和差异，随后可以代你决定一次。审批记录会写明代理身份和原任务号。决定前可让 Agent 用原任务编号调用 `repocare_revoke_delegation` 收回委托。
+
+保留逐项审批时，审阅差异后可以说「批准刚看过的这份方案」。当前客户端会显示仓库和方案版本供你确认；批准后 RepoCare 在独立工作区修改并测试，拒绝或取消也可直接在对话里完成。Agent 可以按操作编号查询结果，指出测试通过、失败或仍在运行。网络结果未知时保留原编号继续查。上传分支、创建 PR 和合并仍使用原交付流程。
+
+默认 `repocare mcp` 只读。`--allow-plan` 只向已授权的工作区提交方案，审批走原工作台。委托模式信任客户端向用户展示真实确认表单；仅把它配置给你信任的客户端。
 
 ## 14. 功能目录怎么读
 
@@ -476,7 +482,7 @@ MCP没有审批/发布/合并/任意HTTP或Shell工具。调用方文字不是�
 - **M13 安全告警与漏洞修补** — tasks / preview。提供专属输入、校验和本地预览；执行能力尚未接通。
 - **M14 架构治理/技术债建议** — tasks / preview。提供专属输入、校验和本地预览；执行能力尚未接通。
 - **M15 多worktree协同任务** — configuration / preview。提供专属输入、校验和本地预览；执行能力尚未接通。
-- **M16 MCP/外部工具接入** — configuration / mixed。本候选repocare mcp已提供标准stdio服务，供外部Agent读取原Gateway/已连接工作区/原作业/同一教程；明确--allow-plan才可向原授权workspace提交方案任务，保留原Pi/Policy/账及网页审批。未提供导入任意外部MCP工具、任意HTTP/Shell、审批/发布/合并或全部MCP扩展；当前mcp表单仍为这些扩展的本地设计预览。
+- **M16 MCP/外部工具接入** — configuration / mixed。本候选repocare mcp已提供标准stdio服务，供外部Agent读取原Gateway/已连接工作区/原作业/同一教程；可用 --allow-plan 向原授权工作区提交方案，沿用原引擎、权限和账本。上述为默认和仅提案模式。委托模式支持接入仓库、发起维护和在客户端审批修复，详见第 13 节。
 - **M17 多Agent分工编排** — configuration / preview。提供专属输入、校验和本地预览；执行能力尚未接通。
 - **M18 外部CLI协作（反重力等）** — configuration / preview。提供专属输入、校验和本地预览；执行能力尚未接通。
 - **M19 受控可执行Skill/插件装载** — configuration / preview。提供专属输入、校验和本地预览；执行能力尚未接通。

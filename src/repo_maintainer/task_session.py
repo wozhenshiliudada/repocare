@@ -669,7 +669,7 @@ class TaskSessionLease:
         require(file.is_file(), 'Missing Pi session file')
         return file
 
-    def _read(self, name, leaf, session_id=None, *, staged_compactions=None):
+    def _read(self, name, leaf, session_id=None, *, staged_compactions=None, historical=False):
         file = self._file(name)
         raw = self._bytes(file)
         known = {}
@@ -690,16 +690,16 @@ class TaskSessionLease:
                                       leaf=leaf, session_id=session_id, compactions=compactions,
                                       base_sha=self.record['scope']['base_sha'])
         if self.record['context'].get('purpose') == INVESTIGATION_PURPOSE:
-            self._verify_investigation(receipt['investigation_results'])
+            self._verify_investigation(receipt['investigation_results'],historical=historical)
         return file, receipt
 
-    def _verify_investigation(self, results):
+    def _verify_investigation(self, results, *, historical=False):
         """Bind every transcript investigation result to the original broker journal."""
         from .git import RepositoryGateway
         from .task_investigation import TaskInvestigation, _hash
         broker = TaskInvestigation(self.store.registry, RepositoryGateway(self.store.source_root),
                                    self.record['task_id'])
-        row = broker.journal()
+        row = broker.journal(historical=historical)
         scope, investigation = row['scope'], self.record['context']['investigation']
         require(scope['task_id'] == self.record['task_id']
                 and scope['repository_id'] == self.store.repository
@@ -732,10 +732,10 @@ class TaskSessionLease:
         require(len(raw) <= MAX_SESSION_BYTES, 'Pi session exceeds read limit')
         return raw
 
-    def descriptor(self):
+    def descriptor(self, *, historical=False):
         saved = self.record['checkpoint']
         require(isinstance(saved, dict), 'Pi task has no completed checkpoint')
-        file, actual = self._read(saved['file'], saved['leaf_id'], saved['session_id'])
+        file, actual = self._read(saved['file'], saved['leaf_id'], saved['session_id'],historical=historical)
         require(all(actual[k] == saved[k] for k in ('prefix_bytes', 'prefix_sha256', 'rounds')),
                 'Committed Pi history changed')
         return {'schema_version': 1, 'task_id': self.record['task_id'], 'revision': self.record['revision'],

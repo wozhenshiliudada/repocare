@@ -333,6 +333,12 @@ class MaintenanceMonitor:
                 getattr(self.hub,'monitor_publication_transport',None))
         if action=='monitor_model_preview':return self.model_authorization.preview(payload)
         if action=='monitor_model_configure':return self.model_authorization.configure(payload)
+        if action in {'monitor_candidate_retry_preview','monitor_candidate_retry_confirm'}:
+            from .monitor_candidate_retry import operate
+            return operate(self,action,payload)
+        if action in {'monitor_read_renewal_preview','monitor_read_renewal_confirm'}:
+            from .monitor_read_renewal import confirm, review
+            return (confirm if action=='monitor_read_renewal_confirm' else review)(self.continuation,payload)
         if action == 'monitor_continuation_inspect':
             return self.continuation.inspect(payload)
         if action == 'monitor_continuation_recover':
@@ -451,12 +457,13 @@ class MaintenanceMonitor:
         event.update(ci_failures=failures, ci_error=ci_error)
         previous = event.get('root_preparation')
         if previous and previous.get('root_rules_sha256') == config['sha256']:
-            old_selection = previous.get('ci_diagnosis', {}).get('selection')
+            prior_ci = previous.get('ci_diagnosis') or previous.get('cloud_ci_review') or {}
+            old_selection = prior_ci.get('selection')
             event['root_preparation_historical'] = bool(old_selection and not any(
                 r.get('id') == old_selection['run_id'] and r.get('attempt') == old_selection['attempt'] for r in failures))
             if failures and event.get('status') == 'healthy':
                 event.update(status='ci_attention', message='本地目录检查已通过，后来出现 CI 失败；保留原结果，不重放检查')
-            if failures and not previous.get('ci_diagnosis'):
+            if failures and not prior_ci:
                 self._root_late_ci(identity, event, config)
             self._event(identity, event)
             return

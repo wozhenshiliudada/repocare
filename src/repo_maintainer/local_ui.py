@@ -95,6 +95,8 @@ class UISession:
         self.target_environment = target_environment
         self.monitor_owned = monitor_owned
         self.monitor_model_job_id = None
+        self.monitor_pristine_permit = None
+        self.monitor_retry_permit = None
         self.monitor_continuation_permit = None
         self.source_guard = source_guard
         self.allow_auto, self.max_attempts, self.label = allow_auto, max_attempts, label
@@ -369,7 +371,7 @@ class UISession:
             self.jobs[request_id] = job
             self.registry.put("job", request_id, job)
             self.active = request_id
-            self.control = JobControl(self._progress) if action in {'plan','auto','resume_run','decision','knowledge_propose','knowledge_refresh_propose','compact_task','model_probe','issue_validation_propose','issue_validation_clarify','issue_watch_check','issue_watch_process'} else None
+            self.control = JobControl(self._progress) if action in {'plan','auto','resume_run','decision','retry_approved_plan','knowledge_propose','knowledge_refresh_propose','compact_task','model_probe','issue_validation_propose','issue_validation_clarify','issue_watch_check','issue_watch_process'} else None
             self.executor.submit(self._execute, request_id, action, payload)
             return dict(job)
 
@@ -541,11 +543,12 @@ class UISession:
         self.registry.put("run", identity, {"run_id": identity})
         self.runs[identity] = {"run_id": identity, "status": "starting"}
 
-    def _checked_plan(self, identity: str) -> tuple[dict, object]:
+    def _checked_plan(self, identity: str, *, consumed_run=None) -> tuple[dict, object]:
         if self.source_guard:
             self.source_guard()
         item = self.plans.get(identity)
-        if item is None or item["view"]["status"] != "awaiting_approval":
+        expected = "consumed" if consumed_run is not None else "awaiting_approval"
+        if item is None or item["view"]["status"] != expected or (consumed_run is not None and item["view"].get("run_id") != consumed_run):
             raise SafetyError("Plan is unknown or already consumed")
         data, file_sha = read_json(item["path"])
         plan = decode_plan(data)
@@ -580,6 +583,32 @@ class UISession:
                     != result["context"]["context_sha256"]):
                 raise SafetyError("Saved plan source memory binding or receipt changed")
         return item, plan
+
+    def _execute_saved_candidate(self,identity,item,plan,task_link,run_id,payload,*,freshness_guard=None):
+        guard = freshness_guard or self.source_guard
+        def approval(current_plan):
+            if guard:
+                guard()
+            self.structure.require_current()
+            self.memory.require_current(current_plan.issue)
+            # Bind the plan actually consumed by repair, not just our earlier file read.
+            if (current_plan.fingerprint != payload["fingerprint"]
+                    or digest(item["path"].read_bytes()) != item["file_sha"]
+                    or RepositoryGateway(self.repo).snapshot() != item["snapshot"]):
+                raise SafetyError("Plan or source changed while entering repair; approval refused")
+            return payload["decision"]
+
+        saved = SavedPlanProvider(item["path"])
+        saved.planning_origin.update(plan_id=identity, file_sha256=item["file_sha"])
+        if task_link:
+            saved.planning_origin['task_id'] = task_link['task_id']
+        return self._register(repair(self.repo, plan.issue, saved,
+                                     self.policy, "approval", self.runs_dir,
+                                     approval=approval,
+                                     actor=payload.get("actor", "local-browser-operator"), max_attempts=1, run_id=run_id,
+                                     freshness_guard=guard, operation_control=self._phase,
+                                     environment_factory=self.target_environment,
+                                     completion_hook=self.failure_feedback.seal if self.failure_feedback else None))
 
     def _plan(self, issue: str) -> dict:
         self._phase('planning')
@@ -838,7 +867,15 @@ class UISession:
                 self.structure.require_current()
                 self.memory.require_current(issue)
                 guard = (lambda candidate:self.failure_feedback.guard(parent,continuation_feedback,candidate)) if continuation_feedback else None
-                task_id = self.task_planner.begin(issue, task_reference, continuation_feedback, guard)
+                if self.monitor_pristine_permit is not None:
+                    job, proof = self.monitor_pristine_permit
+                    if not (self.monitor_owned and self.active == self.monitor_model_job_id == job
+                            and action == 'plan' and task_reference is None and continuation_feedback is None):
+                        raise SafetyError('Original empty Native task requires its own reviewed monitor job')
+                    self.monitor_pristine_permit = None
+                    task_id = self.task_planner.begin(issue, pristine=proof)
+                else:
+                    task_id = self.task_planner.begin(issue, task_reference, continuation_feedback, guard)
                 self.provider.planning_origin = {'task_id': task_id}
             if action == "plan":
                 result = self._plan(issue)
@@ -866,6 +903,12 @@ class UISession:
             if parent:
                 self.registry.put('continuation',run_id,{'parent_run_id':parent,'run_id':run_id,'at':now()})
             return self._register(record)
+        if action == 'retry_approved_plan':
+            permit = self.monitor_retry_permit
+            if not (self.monitor_owned and permit and self.active == permit[0] and payload == permit[1]):
+                raise SafetyError('Candidate retry requires its own reviewed original monitor job')
+            from .monitor_candidate_retry import execute
+            return execute(self,permit[2],payload,permit[3])
         if action == "decision":
             identity = identifier(payload["plan_id"])
             with self.lock:
@@ -889,29 +932,8 @@ class UISession:
                         self.task_planner.link('run', run_id, task_id=task_link['task_id'], db=db)
                 self.runs[run_id] = {"run_id": run_id, "status": "starting"}
 
-            def approval(current_plan):
-                if self.source_guard:
-                    self.source_guard()
-                self.structure.require_current()
-                self.memory.require_current(current_plan.issue)
-                # Bind the plan actually consumed by repair, not just our earlier file read.
-                if (current_plan.fingerprint != payload["fingerprint"]
-                        or digest(item["path"].read_bytes()) != item["file_sha"]
-                        or RepositoryGateway(self.repo).snapshot() != item["snapshot"]):
-                    raise SafetyError("Plan or source changed while entering repair; approval refused")
-                return payload["decision"]
+            return self._execute_saved_candidate(identity,item,plan,task_link,run_id,payload)
 
-            saved = SavedPlanProvider(item["path"])
-            saved.planning_origin.update(plan_id=identity, file_sha256=item["file_sha"])
-            if task_link:
-                saved.planning_origin['task_id'] = task_link['task_id']
-            return self._register(repair(self.repo, plan.issue, saved,
-                                         self.policy, "approval", self.runs_dir,
-                                         approval=approval,
-                                         actor="local-browser-operator", max_attempts=1, run_id=run_id,
-                                         freshness_guard=self.source_guard, operation_control=self._phase,
-                                         environment_factory=self.target_environment,
-                                         completion_hook=self.failure_feedback.seal if self.failure_feedback else None))
         identity = identifier(payload["run_id"])
         if self.registry.load("run").get(identity, {}).get("resolution"):
             raise SafetyError("Closed registration cannot authorize run operations; inspect late evidence manually")
@@ -994,6 +1016,11 @@ def validate_payload(action: str, body: dict) -> dict:
         "reject_publish": {"run_id", "revision", "fingerprint"},
         "recover": {"run_id", "revision"}, "cleanup": {"run_id", "revision"},
     }
+    if action == "decision" and "actor" in body:
+        if (not isinstance(body["actor"], str) or
+                not re.fullmatch(r"mcp-delegated-(?:operator|agent:[a-f0-9]{32})", body["actor"])):
+            raise SafetyError("Unknown delegated approval channel")
+        expected["decision"].add("actor")
     if action not in expected or set(body) != expected[action] | {"request_id"}:
         raise SafetyError("Unexpected operation fields")
     identifier(body["request_id"])

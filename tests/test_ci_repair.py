@@ -168,13 +168,90 @@ class CiOriginalRepairTests(unittest.TestCase):
         self.assertEqual(session.runs,{})
         self.assertEqual(len(self.model.requests),calls);self.assertEqual(self.hub.monitor.registries[mid].budget(),before)
 
-    def test_no_runner_steps_blocks_before_environment_or_model(self):
+    def test_complete_no_runner_steps_uses_independent_local_red_and_original_authorization(self):
         mid=self.prepare_ci(no_steps=True)
-        with patch('repo_maintainer.monitor_preparation.collect_environment_baseline',side_effect=AssertionError('No baseline for missing steps')):
+        event=self.poll(mid);prep=event['root_preparation']
+        self.assertEqual(prep['status'],'reproduced',event)
+        self.assertEqual(prep['repair_trigger'],'independent_local_baseline')
+        self.assertEqual(prep['cloud_ci_status'],'evidence_review')
+        self.assertNotIn('ci_diagnosis',prep);self.assertNotIn('ci_failure_binding',prep)
+        self.assertFalse(prep['remote_ci_verified'])
+        self.assertEqual(prep['baseline']['checks'][0]['category'],'test_failed')
+        self.assertEqual(event['root_execution']['status'],'candidate_ready',event)
+        self.assertNotIn('ci_failure',event['root_execution']['binding'])
+        self.assertEqual(event['root_execution']['ci_result']['cloud_status'],'evidence_review')
+        self.assertFalse(event['root_execution']['ci_result']['remote_ci_verified'])
+        self.preserve_cleanup(self.session(mid,event))
+        budget=self.hub.monitor.registries[mid].budget()
+        self.assertEqual(budget['requests_used'],2);self.assertEqual(len(self.model.requests),2)
+        self.assertNotIn(JOB+'/logs',self.transport.calls)
+        self.poll(mid);self.assertEqual(self.hub.monitor.registries[mid].budget(),budget)
+        self.assertEqual(len(self.model.requests),2)
+
+    def test_no_steps_and_local_green_keeps_cloud_review_without_model(self):
+        mid=self.prepare_ci(no_steps=True,green=True);event=self.poll(mid)
+        self.assertEqual(event['root_preparation']['status'],'baseline_passes',event)
+        self.assertEqual(event['root_preparation']['cloud_ci_status'],'evidence_review')
+        self.assertEqual(event['status'],'ci_attention');self.assertNotIn('root_execution',event)
+        self.assertEqual(len(self.model.requests),0)
+
+    def test_no_steps_local_red_after_revoke_cannot_spend_or_replay(self):
+        mid=self.prepare_ci(no_steps=True);grant=self.hub.monitor.model_authorization.current(mid)
+        self.hub.submit(uuid.uuid4().hex,'monitor_model_revoke',{'monitor_id':mid,'grant_id':grant['id']})
+        before=self.hub.monitor.registries[mid].budget();event=self.poll(mid)
+        self.assertEqual(event['root_preparation']['status'],'reproduced')
+        self.assertNotIn('root_execution',event);self.assertNotIn('model_observation',event)
+        self.assertEqual(len(self.model.requests),0);self.assertEqual(self.hub.monitor.registries[mid].budget(),before)
+
+    def test_no_steps_current_head_cannot_be_retroactively_authorized(self):
+        mid=self.prepare_ci(no_steps=True)
+        self.grant(mid)  # New grant observes this exact already-existing fault SHA.
+        event=self.poll(mid)
+        self.assertEqual(event['root_preparation']['status'],'reproduced')
+        self.assertNotIn('model_observation',event);self.assertNotIn('root_execution',event)
+        self.assertEqual(self.hub.monitor.registries[mid].budget()['requests_used'],0)
+        self.assertEqual(len(self.model.requests),0)
+
+    def test_no_steps_without_local_execution_consent_does_not_run_baseline(self):
+        mid=self.prepare_ci(no_steps=True)
+        self.configure(allow_local_code=False,mode='auto',github_url='https://github.com/example/repo.git')
+        with patch('repo_maintainer.monitor_preparation.collect_environment_baseline',side_effect=AssertionError('No consent')):
+            event=self.poll(mid)
+        self.assertEqual(event['root_preparation']['status'],'execution_consent_required')
+        self.assertFalse(event['root_preparation']['tests_executed'])
+        self.assertEqual(len(self.model.requests),0)
+
+    def test_no_steps_with_incomplete_metadata_stays_original_evidence_review(self):
+        mid=self.prepare_ci(no_steps=True)
+        self.transport.pages[JOBS+'1']=CiReadError('timeout')
+        with patch('repo_maintainer.monitor_preparation.collect_environment_baseline',side_effect=AssertionError('Incomplete CI')):
             event=self.poll(mid)
         self.assertEqual(event['root_preparation']['status'],'evidence_review')
+        self.assertEqual(len(self.model.requests),0)
+
+    def test_no_steps_with_other_successful_steps_cannot_take_local_only_path(self):
+        mid=self.prepare_ci(no_steps=True)
+        value=copy.deepcopy(self.transport.pages[JOBS+'1'].data['jobs'][0])
+        value.update(id=202,conclusion='success',steps=[{'number':1,'name':'some executed check',
+            'status':'completed','conclusion':'success'}])
+        self.transport.pages[JOBS+'1'].data.update(total_count=2,
+            jobs=[self.transport.pages[JOBS+'1'].data['jobs'][0],value])
+        with patch('repo_maintainer.monitor_preparation.collect_environment_baseline',side_effect=AssertionError('Some CI execution exists')):
+            event=self.poll(mid)
+        self.assertEqual(event['root_preparation']['status'],'evidence_review')
+        self.assertEqual(len(self.model.requests),0)
+
+    def test_new_steps_before_local_model_dispatch_reject_original_empty_inventory(self):
+        mid=self.prepare_ci(no_steps=True)
+        original=self.hub.monitor.execution.preview
+        def changed(payload):
+            self.transport.pages[JOBS+'1'].data['jobs'][0]['steps']=[
+                {'number':1,'name':'now executed','status':'completed','conclusion':'failure'}]
+            return original(payload)
+        with patch.object(self.hub.monitor.execution,'preview',side_effect=changed):event=self.poll(mid)
+        self.assertEqual(event['root_preparation']['status'],'reproduced')
+        self.assertEqual(event['model_dispatch']['status'],'blocked_no_replay')
         self.assertNotIn('root_execution',event);self.assertEqual(len(self.model.requests),0)
-        self.assertEqual(self.hub.monitor.registries[mid].budget()['requests_used'],0)
 
     def test_ci_change_during_model_blocks_candidate_and_keeps_original_consumption_without_replay(self):
         mid=self.prepare_ci()

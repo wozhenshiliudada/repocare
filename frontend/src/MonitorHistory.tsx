@@ -5,6 +5,7 @@ import {Evidence,Props,useOperation} from './WorkbenchPages';
 import {TestTable} from './EvidenceView';
 import {MonitorContinuationControls} from './MonitorContinuationControls';
 import {MonitorFailureFollowupControls} from './MonitorFailureFollowupControls';
+import {MonitorCandidateRetry} from './MonitorCandidateRetry';
 import {latestResult} from './operation-model.mjs';
 type Data=Record<string,any>;
 
@@ -32,16 +33,16 @@ export function MonitorHistory({p,event}:{p:Props;event:Data}){
  const recovery=latestResult(p.hub,'monitor_recovery_preview',(r:Data)=>r.monitor_id===event.monitor_id&&r.event_id===event.id);
  useEffect(()=>{setValue(null);setError('');},[event.monitor_id,event.id]);
  async function read(){
-  if(loading)return;setLoading(true);setError('');
+  if(loading)return;setLoading(true);setError('');setValue(null);
   try{setValue(await p.request('/api/monitors/'+encodeURIComponent(event.monitor_id)+'/events/'+encodeURIComponent(event.id)+'/history'));}
   catch(e){setError((e as Error).message);setValue(null);}finally{setLoading(false);}
  }
  return <section aria-label={ui("历史与恢复入口")} className="inline-notice">
   <p>{ui("提交或规则变化后仍可查看旧证据。重新调查和继续原任务各自核验，不能用旧审批覆盖新版本。")}</p>
-  <div className="button-row"><AsyncButton disabled={loading} onClick={read}>{loading?ui("正在读取原历史…"):ui("只读查看历史方案、Diff与测试")}</AsyncButton>
+  <div className="button-row"><AsyncButton disabled={loading} onClick={read}>{loading?ui("正在读取原历史…"):event.failure_parent_run_id||event.display_status==='rolled_back'?ui("查看原候选记录，核查能否复用已批准方案","Review the original candidate and check whether its approved plan can be reused"):ui("只读查看历史方案、Diff与测试")}</AsyncButton>
    <AsyncButton feedback={op.feedback} disabled={op.busy} onClick={()=>op.send('monitor_recovery_preview',{monitor_id:event.monitor_id,event_id:event.id})}>{ui("检查接下来能做什么")}</AsyncButton></div>
   {error&&<p className="error-text" role="alert">{error}</p>}{op.status}
-  {value&&<MonitorHistoryView value={value}/>}
+  {value&&value.monitor_id===event.monitor_id&&value.event_id===event.id&&<><MonitorHistoryView value={value}/><MonitorCandidateRetry p={p} event={event} history={value}/></>}
   <MonitorContinuationControls p={p} event={event}/>
   <MonitorFailureFollowupControls p={p} event={event}/>
   {recovery&&<div><p>{recovery.message}</p>

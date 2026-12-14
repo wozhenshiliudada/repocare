@@ -69,6 +69,9 @@ class MonitorContinuation:
         mid,eid = identity(payload['monitor_id'],16),identity(payload['event_id'],16)
         require(payload['mode'] in {'approval','auto'}, '接续模式无效')
         if payload['run_id'] is not None:identity(payload['run_id'],32)
+        if not unlinked(self.monitor.root/mid/'r'/eid).exists():
+            from .monitor_unused_intent import inspect
+            return inspect(self,mid,eid,payload)
         event,source,policy,provider,root,registry,binding,recorded = self.context(mid,eid)
         budget = registry.budget()
         require(budget['requests_reserved_unknown']==0, '原共享账存在未知消费；先核验，不清零或重放')
@@ -83,6 +86,10 @@ class MonitorContinuation:
             'max_attempts':event['root_execution']['max_attempts'] if payload['mode']=='auto' else 1,
             'model_limits':self.monitor.hub.original_model_limits()}
         jobs,plans,runs = recorded.load('job'),recorded.load('plan'),recorded.load('run')
+        if jobs and not plans and not runs and latest['status'] == 'failed_no_replay' and all(
+                item.get('action') == 'plan' and item.get('status') == 'failed' for item in jobs.values()):
+            from .monitor_unused_intent import inspect
+            return inspect(self,mid,eid,payload,(event,source,policy,provider,root,registry,binding,recorded))
         # A model/UI job may have completed before the monitor acknowledgement was saved.
         job = jobs.get(latest.get('job_id'))
         if latest['status'] in {'started','interrupted_no_replay','failed_no_replay'} and job and job['status']=='finished':
@@ -220,6 +227,9 @@ class MonitorContinuation:
     def start(self, payload):
         value = self.checked(payload)
         require(value['can_continue'], '尚未满足新一轮接续条件')
+        if value['status'] in {'first_plan_available','first_plan_existing_native_available'}:
+            from .monitor_unused_intent import start
+            return start(self,value)
         mid,eid = value['monitor_id'],value['event_id']
         registry = self.monitor.registries[mid]
         row = {'id':uuid.uuid4().hex,'kind':'continuation','event_id':eid,'binding':value['binding'],
